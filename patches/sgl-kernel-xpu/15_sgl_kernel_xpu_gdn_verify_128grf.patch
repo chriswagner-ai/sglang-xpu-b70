@@ -1,0 +1,130 @@
+--- a/src/sycl/gdn_attn/gated_delta_rule.hpp
++++ b/src/sycl/gdn_attn/gated_delta_rule.hpp
+@@ -555,7 +555,7 @@
+ //     position's own snapshot (within the same request's scratch row)
+ //     instead of carried forward sequentially. `nullptr` selects the fast
+ //     chain-only path (register-carried state, no extra scratch reload).
+-template <typename T, typename StateT, typename index_t, int k_bucket_size>
++template <typename T, typename StateT, typename index_t, int k_bucket_size, bool HasParentTree = true>
+ struct gated_delta_rule_verify_kernel {
+  public:
+   static constexpr int group_size = 32;
+@@ -652,19 +652,16 @@
+     float state_local[v_dim_per_sg * k_bucket_size];
+     float q_local[k_bucket_size];
+     float k_local[k_bucket_size];
+-    float v_local[v_dim_per_sg];
+-
++
++    const int head_base = num_v_heads_id * head_k_dim * head_v_dim + head_v_dim_id * head_k_dim + k_bucket_size * sg_local_id;
+     // -- Seed from the COMMITTED pool (read-only; never written back here) ---
+     const int seed_idx = cache_indices[batch_id];
+-    const StateT* seed_state_ptr = ssm_state + static_cast<int64_t>(seed_idx) * ssm_state_stride_0;
++    const StateT* seed_state_ptr = ssm_state + static_cast<int64_t>(seed_idx) * ssm_state_stride_0 + head_base;
+ #pragma unroll
+     for (int j = 0; j < v_dim_per_sg; ++j) {
+ #pragma unroll
+       for (int i = 0; i < k_bucket_size; ++i) {
+-        state_local[j * k_bucket_size + i] =
+-            static_cast<float>(seed_state_ptr
+-                                   [num_v_heads_id * head_k_dim * head_v_dim + (k_bucket_size * sg_local_id + i) +
+-                                    (head_v_dim_id + j) * head_k_dim]);
++        state_local[j * k_bucket_size + i] = static_cast<float>(seed_state_ptr[j * head_k_dim + i]);
+       }
+     }
+ 
+@@ -675,21 +672,17 @@
+ 
+     // -- Iterate over the num_spec_tokens tokens of this sequence -------------
+     for (int t_local = 0; t_local < num_spec_tokens; ++t_local) {
+-      // Tree attention: reload the parent step's snapshot from this
+-      // request's own scratch row instead of carrying state_local forward.
+-      // step_idx == 0 always keeps the seeded state above.
+-      if (retrieve_parent_token != nullptr && t_local != 0) {
+-        int parent_step = static_cast<int>(retrieve_parent_token[batch_id * num_spec_tokens + t_local]);
+-        if (parent_step >= 0) {
+-          const StateT* parent_ptr = scratch_base + static_cast<int64_t>(parent_step) * step_stride;
+-#pragma unroll
+-          for (int j = 0; j < v_dim_per_sg; ++j) {
+-#pragma unroll
+-            for (int i = 0; i < k_bucket_size; ++i) {
+-              state_local[j * k_bucket_size + i] =
+-                  static_cast<float>(parent_ptr
+-                                         [num_v_heads_id * head_k_dim * head_v_dim + (k_bucket_size * sg_local_id + i) +
+-                                          (head_v_dim_id + j) * head_k_dim]);
++      if constexpr (HasParentTree) {
++        if (retrieve_parent_token != nullptr && t_local != 0) {
++          int parent_step = static_cast<int>(retrieve_parent_token[batch_id * num_spec_tokens + t_local]);
++          if (parent_step >= 0) {
++            const StateT* parent_ptr = scratch_base + static_cast<int64_t>(parent_step) * step_stride + head_base;
++#pragma unroll
++            for (int j = 0; j < v_dim_per_sg; ++j) {
++#pragma unroll
++              for (int i = 0; i < k_bucket_size; ++i) {
++                state_local[j * k_bucket_size + i] = static_cast<float>(parent_ptr[j * head_k_dim + i]);
++              }
+             }
+           }
+         }
+@@ -744,28 +737,24 @@
+         kv_mem[i] = sycl::reduce_over_group(sg, kv_mem[i], sycl::plus<>());
+       }
+ 
+-#pragma unroll
+-      for (int i = 0; i < v_dim_per_sg; ++i) {
+-        v_local[i] = v[t * num_v_heads * head_v_dim + num_v_heads_id * head_v_dim + head_v_dim_id + i];
+-      }
+-      float delta[v_dim_per_sg];
+-#pragma unroll
+-      for (int i = 0; i < v_dim_per_sg; ++i) {
+-        delta[i] = (v_local[i] - kv_mem[i]) * beta;
++      const int v_offset = t * num_v_heads * head_v_dim + num_v_heads_id * head_v_dim + head_v_dim_id;
++#pragma unroll
++      for (int i = 0; i < v_dim_per_sg; ++i) {
++        kv_mem[i] = (static_cast<float>(v[v_offset + i]) - kv_mem[i]) * beta;
+       }
+ 
+       float res[v_dim_per_sg];
+ #pragma unroll
+-      for (int i = 0; i < v_dim_per_sg; ++i) {
+-        res[i] = 0.0f;
+-      }
+-#pragma unroll
+       for (int j = 0; j < v_dim_per_sg; ++j) {
++        float acc = 0.0f;
++        const float dj = kv_mem[j];
+ #pragma unroll
+         for (int i = 0; i < k_bucket_size; ++i) {
+-          state_local[j * k_bucket_size + i] += k_local[i] * delta[j];
+-          res[j] += state_local[j * k_bucket_size + i] * q_local[i];
++          float s = state_local[j * k_bucket_size + i] + k_local[i] * dj;
++          state_local[j * k_bucket_size + i] = s;
++          acc += s * q_local[i];
+         }
++        res[j] = acc;
+       }
+ #pragma unroll
+       for (int i = 0; i < v_dim_per_sg; ++i) {
+@@ -846,7 +835,21 @@
+     const int head_k_dim,
+     const int num_v_heads,
+     const int head_v_dim) {
+-  using KERNEL = gated_delta_rule_verify_kernel<T, StateT, index_t, k_bucket_size>;
++  if (retrieve_parent_token == nullptr) {
++    using KERNEL_CHAIN = gated_delta_rule_verify_kernel<T, StateT, index_t, k_bucket_size, false>;
++    auto range = KERNEL_CHAIN::get_nd_range(num_spec_decodes, num_v_heads, head_v_dim);
++    assert(head_v_dim % KERNEL_CHAIN::v_dim_per_group == 0);
++    queue.submit([&](sycl::handler& cgh) {
++      KERNEL_CHAIN task(
++          core_attn_out, q, k, v, b, a, A_log, dt_bias, ssm_state, ssm_state_stride_0,
++          token_indx, cache_indices, intermediate_states_buffer, intermediate_states_stride_0,
++          intermediate_state_indices, nullptr, num_spec_decodes, num_spec_tokens,
++          num_k_heads, head_k_dim, num_v_heads, head_v_dim);
++      cgh.parallel_for(range, task);
++    });
++    return;
++  }
++  using KERNEL = gated_delta_rule_verify_kernel<T, StateT, index_t, k_bucket_size, true>;
+   auto range = KERNEL::get_nd_range(num_spec_decodes, num_v_heads, head_v_dim);
+   assert(head_v_dim % KERNEL::v_dim_per_group == 0);
+   queue.submit([&](sycl::handler& cgh) {

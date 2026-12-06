@@ -1,0 +1,221 @@
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -128,6 +128,127 @@
+ _GFX950_HIPBLASLT_ROWS = range(33, 129)
+ logger = logging.getLogger(__name__)
+ 
++# === B70 XPU DFlash2 Optimization Overlay (Zero-Cast INT4 + Fused AG + Triton Conv) ===
++import os as _b70_os
++
++def _b70_pack_bf16_to_xpu_int4(weight: torch.Tensor, group_size: int = 128):
++    from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import (
++        pack_int4_to_uint8,
++    )
++    device = weight.device
++    dtype = weight.dtype
++    n_rows, k_cols = weight.shape
++    assert k_cols % group_size == 0 and k_cols % 8 == 0
++    num_groups = k_cols // group_size
++    chunk = 4096
++    code_parts = []
++    scale_parts = []
++    for i in range(0, n_rows, chunk):
++        wc = weight[i : i + chunk].float()
++        wg = wc.view(wc.shape[0], num_groups, group_size)
++        maxabs = wg.abs().amax(dim=-1).clamp_min(1e-8)
++        sc = maxabs / 7.0  # [chunk_n, num_groups]
++        q = (wg / sc.unsqueeze(-1)).round().clamp(-8, 7).to(torch.int32) + 8
++        code_parts.append(pack_int4_to_uint8(q.reshape(wc.shape[0], k_cols)))
++        scale_parts.append(sc.to(dtype))
++    q_uint8 = torch.cat(code_parts, dim=0).contiguous()  # [N, K // 2]
++    qweight_packed = torch.ops.aten._convert_weight_to_int4pack(q_uint8, 8)
++    scales = torch.cat(scale_parts, dim=0).t().contiguous()  # [K // gs, N]
++    zp = torch.full((num_groups, n_rows), 8, dtype=torch.int8, device=device)
++    return qweight_packed, scales, zp, n_rows, group_size
++
++
++class _B70XpuInt4QuantMethod:
++    def __init__(self, qweight, scales, zp, out_features, group_size):
++        self.qweight = qweight
++        self.scales = scales
++        self.zp = zp
++        self.out_features = out_features
++        self.group_size = group_size
++
++    def apply(self, layer, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
++        from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import xpu_int4pack_mm
++        return xpu_int4pack_mm(
++            x, self.qweight, self.group_size, self.scales, self.zp, self.out_features, bias
++        )
++
++
++class _B70XpuInt4PlainLinear(nn.Module):
++    def __init__(self, orig_linear: nn.Linear, group_size: int = 128):
++        super().__init__()
++        self.in_features = orig_linear.in_features
++        self.out_features = orig_linear.out_features
++        qw, sc, zp, n_out, gs = _b70_pack_bf16_to_xpu_int4(orig_linear.weight.data, group_size)
++        self.register_buffer("qweight", qw, persistent=False)
++        self.register_buffer("scales", sc, persistent=False)
++        self.register_buffer("zp", zp, persistent=False)
++        self.bias = orig_linear.bias
++        self.group_size = gs
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import xpu_int4pack_mm
++        return xpu_int4pack_mm(
++            x, self.qweight, self.group_size, self.scales, self.zp, self.out_features, self.bias
++        )
++
++
++@torch.no_grad()
++def _b70_maybe_quantize_dflash_model(model: nn.Module) -> None:
++    if getattr(model, "_b70_int4_done", False):
++        return
++    if hasattr(torch, "xpu") and torch.xpu.is_available() and torch.xpu.is_current_stream_capturing():
++        return
++    model._b70_int4_done = True
++    if _b70_os.environ.get("B70_SGLANG_DFLASH_INT4", "1") != "1":
++        return
++    tot_orig = 0
++    tot_int4 = 0
++    n_mod = 0
++    if isinstance(getattr(model, "fc", None), nn.Linear) and model.fc.weight.shape[1] % 128 == 0:
++        w = model.fc.weight.data
++        if w.is_xpu and w.dtype in (torch.bfloat16, torch.float16):
++            orig_b = w.numel() * w.element_size()
++            new_fc = _B70XpuInt4PlainLinear(model.fc, 128)
++            int4_b = new_fc.qweight.numel() * 4 + new_fc.scales.numel() * 2 + new_fc.zp.numel()
++            model.fc = new_fc
++            tot_orig += orig_b
++            tot_int4 += int4_b
++            n_mod += 1
++
++    for layer in getattr(model, "layers", []):
++        cands = [
++            getattr(layer.self_attn, "qkv_proj", None),
++            getattr(layer.self_attn, "o_proj", None),
++            getattr(layer.mlp, "gate_up_proj", None),
++            getattr(layer.mlp, "down_proj", None),
++        ]
++        for mod in cands:
++            if mod is None or not hasattr(mod, "weight") or not hasattr(mod, "quant_method"):
++                continue
++            w = mod.weight.data
++            if not w.is_xpu or w.ndim != 2 or w.numel() == 0 or w.shape[1] % 128 != 0:
++                continue
++            if w.dtype not in (torch.bfloat16, torch.float16):
++                continue
++            orig_b = w.numel() * w.element_size()
++            qw, sc, zp, n_out, gs = _b70_pack_bf16_to_xpu_int4(w, 128)
++            mod.quant_method = _B70XpuInt4QuantMethod(qw, sc, zp, n_out, gs)
++            int4_b = qw.numel() * 4 + sc.numel() * 2 + zp.numel()
++            w.set_(torch.empty(0, dtype=w.dtype, device=w.device))
++            tot_orig += orig_b
++            tot_int4 += int4_b
++            n_mod += 1
++    if n_mod > 0:
++        torch.xpu.empty_cache()
++        logger.info(
++            "[B70] DFlash2 Zero-Cast XPU INT4 overlay converted %d modules: %.2f GB -> %.2f GB",
++            n_mod,
++            tot_orig / 1e9,
++            tot_int4 / 1e9,
++        )
++# === End B70 Helper Block ===
++
++
+ 
+ def _logical_linear_weight_shape(
+     param: torch.Tensor,
+@@ -151,6 +272,30 @@
+     hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
+ ) -> torch.Tensor:
+     """Project draft hiddens through the target head, restricted to the org vocab."""
++    if (
++        not use_quant_head
++        and hidden.is_xpu
++        and _b70_os.environ.get("B70_SGLANG_DRAFT_LMHEAD_INT4", "1") == "1"
++        and lm_head.weight.shape[1] % 128 == 0
++    ):
++        cache = getattr(lm_head, "_b70_draft_int4_cache", None)
++        if cache is None or cache[3] != num_org:
++            if hasattr(torch, "xpu") and torch.xpu.is_current_stream_capturing():
++                return torch.matmul(hidden.to(lm_head.weight.dtype), lm_head.weight[:num_org].T)
++            with torch.no_grad():
++                qw, sc, zp, n_out, gs = _b70_pack_bf16_to_xpu_int4(
++                    lm_head.weight.data[:num_org].contiguous(), 128
++                )
++                cache = (qw, sc, zp, n_out, gs)
++                lm_head._b70_draft_int4_cache = cache
++                logger.info(
++                    "[B70] Built INT4 Draft lm_head cache (rows=%d, %.2f MB) keeping target BF16 lossless",
++                    n_out,
++                    (qw.numel() * 4 + sc.numel() * 2) / 1e6,
++                )
++        from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import xpu_int4pack_mm
++        qw, sc, zp, n_out, gs = cache
++        return xpu_int4pack_mm(hidden.to(sc.dtype), qw, gs, sc, zp, n_out, None)
+     if not use_quant_head:
+         weight = lm_head.weight
+         h = hidden.to(weight.dtype)
+@@ -309,6 +454,15 @@
+     gathered = _fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
+     if gathered is not None:
+         gathered_vals, gathered_ids = gathered
++    elif vals.is_xpu and _b70_os.environ.get("B70_SGLANG_FUSED_CANDIDATE_AG", "1") == "1":
++        _rows, _k = vals.shape
++        _tp = lm_head.tp_size
++        _packed = torch.empty((_rows, 2 * _k), dtype=torch.int32, device=vals.device)
++        _packed[:, :_k] = vals.float().view(torch.int32)
++        _packed[:, _k:] = global_ids.to(torch.int32)
++        _ag = lm_head.tp_group.all_gather(_packed, dim=-1).view(_rows, _tp, 2 * _k)
++        gathered_vals = _ag[:, :, :_k].contiguous().view(torch.float32).reshape(_rows, _tp * _k)
++        gathered_ids = _ag[:, :, _k:].reshape(_rows, _tp * _k).long()
+     else:
+         gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
+         gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
+@@ -974,7 +1128,10 @@
+ 
+     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
+         # NVIDIA only: the Triton kernel is not validated on ROCm.
+-        if _is_cuda and hidden_states.is_cuda and hidden_states.dim() == 2:
++        if (
++            (_is_cuda and hidden_states.is_cuda)
++            or (hidden_states.is_xpu and _b70_os.environ.get("B70_SGLANG_GROUPED_CONV_TRITON", "1") == "1")
++        ) and hidden_states.dim() == 2:
+             return dflash_grouped_conv(
+                 hidden_states=hidden_states,
+                 delta=delta,
+@@ -1355,6 +1512,7 @@
+ 
+     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+         """Project concatenated target-layer hidden states into draft hidden_size."""
++        _b70_maybe_quantize_dflash_model(self)
+         expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
+             raise ValueError(
+@@ -1399,12 +1557,9 @@
+         return parallel.tp_rank * width, (parallel.tp_rank + 1) * width
+ 
+     def _gather_fc_columns(self, local: torch.Tensor) -> torch.Tensor:
+-        # Each element is one rank's value plus zeros, so the all-reduce gathers
+-        # exactly (a -0.0 comes back as +0.0).
+-        start, end = self.fc_tp_columns
+-        full = local.new_zeros(local.shape[0], int(self.config.hidden_size))
+-        full[:, start:end] = local
+-        return get_parallel().tp_group.all_reduce(full)
++        # Use direct all_gather along feature dim instead of zero-padded all_reduce
++        # to halve PCIe collective traffic and avoid temporary [N, hidden_size] zero allocation.
++        return get_parallel().tp_group.all_gather(local.contiguous(), dim=-1)
+ 
+     def _project_target_hidden_tp(self, target_hidden: torch.Tensor) -> torch.Tensor:
+         """``fc(target_hidden)`` with each TP rank projecting its contiguous slice of the
+@@ -1430,6 +1585,7 @@
+         get_embedding: bool = False,
+         pp_proxy_tensors=None,
+     ) -> LogitsProcessorOutput:
++        _b70_maybe_quantize_dflash_model(self)
+         if input_embeds is None:
+             if self.embed_tokens is not None:
+                 input_embeds = self.embed_tokens(input_ids)

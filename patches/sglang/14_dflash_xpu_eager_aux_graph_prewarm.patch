@@ -1,0 +1,116 @@
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -188,7 +188,7 @@
+ def _unit_scale_on_hip(scale):
+     """ROCm: a missing draft KV scale becomes 1.0, which takes the fused fp8 write (bit-exact
+     with the eager saturating cast it replaces); other platforms keep None."""
+-    return 1.0 if scale is None and is_hip() else scale
++    return 1.0 if scale is None and (is_hip() or is_xpu()) else scale
+ 
+ 
+ class _DflashDraftSampler:
+@@ -777,11 +777,14 @@
+         self._use_commit_metadata = (
+             (is_cuda() or is_xpu()) and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
+         )
++        self._b70_eager_aux_graph = (
++            is_xpu() and os.environ.get('B70_EAGER_AUX_GRAPH', '0') == '1'
++        )
+         self._use_aux_graph = (
+             (is_cuda() or is_xpu())
+             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
+             and self.lilicorr is None
+-            and envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get()
++            and (envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get() or self._b70_eager_aux_graph)
+         )
+         self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
+         # A megakernel's decode round (kimi_k31_dflash_binding.py), or None for the stock
+@@ -1077,8 +1080,71 @@
+             self._draft_worker.init_cuda_graphs(
+                 capture_decode_cuda_graph=capture_decode_cuda_graph
+             )
++            if capture_decode_cuda_graph and self._use_aux_graph and self._b70_eager_aux_graph:
++                self._prewarm_xpu_aux_graphs()
+             if target_dp_enabled and not _is_npu and self.selector is not None:
+                 self._warm_eager_selector()
++
++    def _prewarm_xpu_aux_graphs(self) -> None:
++        if not self._use_fused_kv_materialize or self._fused_kv_helper is None:
++            logger.warning('[B70][Patch#14] Skipping eager XPU aux graph capture: fused KV helper inactive.')
++            return
++        max_reqs = int(self.model_runner.max_running_requests or 32)
++        block_size = int(self.block_size)
++        dtype = self.draft_model_runner.dtype
++        # Fix F6: pre-allocate max workspace once BEFORE any XPUGraph capture so
++        # smaller-bs graphs never reference freed USM workspace addresses.
++        self._fused_kv_helper._ensure_workspace(max_reqs * block_size, dtype)
++        projected = self.draft_model.fc_tp_columns is not None
++        hidden_dim = (
++            int(self.draft_model.config.hidden_size)
++            if projected
++            else int(
++                self.draft_model.num_context_features
++                * self.target_worker.model_runner.model_config.hidden_size
++            )
++        )
++        current = torch.xpu.current_stream(self.device)
++        torch.xpu.synchronize(self.device)
++        for bs in range(max_reqs, 0, -1):
++            rows = bs * block_size
++            hidden_buf = torch.zeros((rows, hidden_dim), dtype=dtype, device=self.device)
++            loc_buf = torch.zeros((rows,), dtype=torch.int64, device=self.device)
++            pos_buf = torch.zeros((rows,), dtype=torch.int64, device=self.device)
++            # commit_buf = 0 ensures warmup & capture launch identical kernels while
++            # writing 0 slots into the draft KV pool.
++            commit_buf = torch.zeros((bs,), dtype=torch.int32, device=self.device)
++            static = (hidden_buf, loc_buf, pos_buf, commit_buf)
++            loc_shape = (bs, block_size)
++            key = (tuple(hidden_buf.shape), loc_shape)
++
++            def _make_append(hb, lb, pb, cb, lshape):
++                def _run():
++                    self._append_target_hidden_to_draft_kv_by_loc(
++                        target_hidden=hb,
++                        cache_loc=lb,
++                        positions=pb,
++                        cache_loc_2d=lb.view(lshape),
++                        commit_lens=cb,
++                        projected=projected,
++                    )
++                return _run
++
++            append_fn = _make_append(hidden_buf, loc_buf, pos_buf, commit_buf, loc_shape)
++            with torch.inference_mode():
++                append_fn()
++                torch.xpu.synchronize(self.device)
++                graph = torch.xpu.XPUGraph()
++                with torch.xpu.graph(graph, stream=current):
++                    append_fn()
++                torch.xpu.synchronize(self.device)
++            self._aux_graphs[key] = (static, graph)
++        logger.info(
++            '[B70][Patch#14] Eagerly captured %d XPU aux graphs on current_stream (bs=1..%d, projected=%s)',
++            len(self._aux_graphs),
++            max_reqs,
++            projected,
++        )
+ 
+     def _warm_eager_selector(self) -> None:
+         # Build selector kernels before serving rather than under the watchdog.
+@@ -2492,6 +2558,16 @@
+         key = (tuple(target_hidden.shape), tuple(cache_loc_2d.shape))
+         entry = self._aux_graphs.get(key)
+         inputs = (target_hidden, cache_loc, positions, commit_lens)
++        if entry is None and getattr(self, '_b70_eager_aux_graph', False):
++            self._append_target_hidden_to_draft_kv_by_loc(
++                target_hidden=target_hidden,
++                cache_loc=cache_loc,
++                positions=positions,
++                cache_loc_2d=cache_loc_2d,
++                commit_lens=commit_lens,
++                projected=projected,
++            )
++            return
+         if entry is None:
+             static = tuple(torch.empty_like(t) for t in inputs)
+             for dst, src in zip(static, inputs):

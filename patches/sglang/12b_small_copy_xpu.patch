@@ -1,0 +1,20 @@
+--- a/python/sglang/kernels/ops/memory/small_copy.py
++++ b/python/sglang/kernels/ops/memory/small_copy.py
+@@ -63,7 +63,7 @@
+         torch.float64,
+     )
+     device = dsts[0].device
+-    if device.type != "cuda":
++    if device.type not in ("cuda", "xpu"):
+         return False
+     sizes, cols, src_strides, dst_strides, bit_widths = [], [], [], [], []
+     src_ranges, dst_ranges = [], []
+@@ -155,7 +155,7 @@
+         )
+     for dst, row in zip(dsts, values):
+         if (
+-            dst.device.type != "cuda"
++            dst.device.type not in ("cuda", "xpu")
+             or dst.dtype not in (torch.int32, torch.int64)
+             or dst.ndim != 1
+             or not dst.is_contiguous()

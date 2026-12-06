@@ -1,0 +1,31 @@
+--- a/python/sglang/srt/speculative/dflash_draft_ring.py
++++ b/python/sglang/srt/speculative/dflash_draft_ring.py
+@@ -43,7 +43,7 @@
+     get_spec,
+ )
+ 
+-DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa4")
++DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa4", "intel_xpu")
+ 
+ 
+ def dflash_dcp_mla_draft_backend() -> str:
+@@ -132,8 +132,8 @@
+     draft_window_size: Optional[int],
+     is_cuda: bool,
+ ) -> Optional[str]:
+-    if not is_cuda:
+-        return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
++    if not (is_cuda or get_platform().is_xpu):
++        return f"draft backend {draft_backend!r} reads a paged ring only on CUDA/XPU"
+     if dcp_size > 1 or attn_cp_size > 1:
+         return "an MHA draft's ring has no context-parallel layout"
+     if enable_dp_attention:
+@@ -251,7 +251,7 @@
+         # PD writes min_pos rows remotely; Mooncake's NVLink transport only
+         # reaches memory from the KV pools' cuMemCreate pool.
+         mem_pool = pool.maybe_get_custom_mem_pool()
+-        with torch.cuda.use_mem_pool(mem_pool) if mem_pool else nullcontext():
++        with (torch.cuda.use_mem_pool(mem_pool) if (mem_pool and get_platform().is_cuda) else nullcontext()):
+             self.min_pos = torch.zeros(
+                 req_to_token_rows, dtype=torch.int32, device=device
+             )

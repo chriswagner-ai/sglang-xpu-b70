@@ -1,0 +1,271 @@
+--- a/python/sglang/srt/layers/attention/xpu_backend.py
++++ b/python/sglang/srt/layers/attention/xpu_backend.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import json
+ import logging
+ import os
+ from typing import TYPE_CHECKING, Optional, Tuple
+@@ -302,6 +303,31 @@
+             os.environ.get("SGLANG_XPU_SPEC_DECODE_MAX_SPLITS", "4")
+         )
+         self._spec_offsets_cache: dict[int, torch.Tensor] = {}
++        self._draft_kv_ring = None
++        self._ring_page_cols: Optional[torch.Tensor] = None
++        self._unit_fp8_descale = torch.ones((1,), dtype=torch.float32, device=self.device)
++        self._b70_bidir_swa_fix = os.environ.get('B70_SGLANG_BIDIR_SWA_FIX', '1') == '1'
++        self._custom_fp8_kv_scales: dict[int, tuple[torch.Tensor, torch.Tensor, float, float]] = {}
++        scales_json_path = os.environ.get('B70_FP8_KV_SCALES_JSON', '').strip()
++        if scales_json_path and not self._is_draft_worker and os.path.isfile(scales_json_path):
++            with open(scales_json_path, 'r', encoding='utf-8') as _sf:
++                _raw_scales = json.load(_sf)
++            for _lid_str, _kv in _raw_scales.items():
++                _ks = float(_kv['k_scale'])
++                _vs = float(_kv['v_scale'])
++                self._custom_fp8_kv_scales[int(_lid_str)] = (
++                    torch.tensor([_ks], dtype=torch.float32, device=self.device),
++                    torch.tensor([_vs], dtype=torch.float32, device=self.device),
++                    _ks,
++                    _vs,
++                )
++        logger.info(
++            '[B70][Patch#13] XPU opt-12 backend init: draft=%s kv_dtype=%s bidir_swa_fix=%s custom_fp8_scales=%d',
++            self._is_draft_worker,
++            self.kv_cache_dtype,
++            self._b70_bidir_swa_fix,
++            len(self._custom_fp8_kv_scales),
++        )
+         try:
+             dev_idx = (
+                 self.device.index
+@@ -352,6 +378,69 @@
+         ns = 1 << (raw - 1).bit_length()
+         return min(self._spec_decode_max_splits, max(1, ns))
+ 
++    def set_draft_kv_ring(self, ring) -> None:
++        if (
++            not ring.paged
++            or self.use_mla
++            or self.use_sliding_window_kv_pool
++            or self.runner_ids.is_translating
++            or self.topk > 1
++        ):
++            raise ValueError(
++                'intel_xpu reads only a paged ring on a plain MHA pool with topk 1.'
++            )
++        self._draft_kv_ring = ring
++        self._ring_page_cols = (
++            torch.arange(self.max_num_pages, device=self.device) % ring.pages_per_req
++        ).to(torch.int32)
++        logger.info(
++            '[B70][Patch#13][H2] Attached paged DFlashDraftKVRing on intel_xpu: pages_per_req=%d rows_per_req=%d',
++            ring.pages_per_req,
++            ring.rows_per_req,
++        )
++
++    def _ring_seq_lens(
++        self,
++        forward_mode: ForwardMode,
++        req_pool_indices: torch.Tensor,
++        seq_lens: torch.Tensor,
++    ) -> torch.Tensor:
++        ring = self._draft_kv_ring
++        if ring is None or not forward_mode.is_target_verify():
++            return seq_lens
++        return ring.relative_seq_lens(req_pool_indices, seq_lens)
++
++    def _fill_ring_page_table(
++        self, req_pool_indices: torch.Tensor, page_table: torch.Tensor
++    ) -> None:
++        cols = self._ring_page_cols
++        width = page_table.shape[1]
++        if width > cols.numel():
++            cols = (
++                torch.arange(width, device=cols.device)
++                % self._draft_kv_ring.pages_per_req
++            ).to(torch.int32)
++        self._draft_kv_ring.fill_page_table(req_pool_indices, cols[:width], page_table)
++
++    def _maybe_bind_custom_fp8_scales(self, layer: RadixAttention) -> None:
++        if self._custom_fp8_kv_scales and layer.layer_id in self._custom_fp8_kv_scales:
++            if layer.k_scale is None:
++                ks_t, vs_t, ks_f, vs_f = self._custom_fp8_kv_scales[layer.layer_id]
++                layer.k_scale = ks_t.squeeze(0)
++                layer.v_scale = vs_t.squeeze(0)
++                layer.k_scale_float = ks_f
++                layer.v_scale_float = vs_f
++
++    def _resolve_fp8_descale(
++        self, layer: RadixAttention
++    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
++        if self.kv_cache_dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
++            return None, None
++        self._maybe_bind_custom_fp8_scales(layer)
++        ks = layer.k_scale if getattr(layer, 'k_scale', None) is not None else self._unit_fp8_descale
++        vs = layer.v_scale if getattr(layer, 'v_scale', None) is not None else self._unit_fp8_descale
++        return ks, vs
++
+     def _assert_dcp_supported(self):
+         if self.has_swa:
+             raise ValueError(_DCP_SWA_MSG)
+@@ -379,6 +468,8 @@
+         k: torch.Tensor,
+         v: torch.Tensor,
+     ):
++        if self._custom_fp8_kv_scales:
++            self._maybe_bind_custom_fp8_scales(layer)
+         if self.dcp_size == 1:
+             self.kv_layers.layer(layer.layer_id).store(
+                 layer,
+@@ -574,8 +665,13 @@
+                 # verify. Segment queries/keys by the per-request width the
+                 # spec_info carries, not the global (mirrors the triton backend).
+                 num_tokens_per_req = forward_batch.spec_info.num_tokens_per_req
++                verify_seq_lens = self._ring_seq_lens(
++                    forward_batch.forward_mode,
++                    forward_batch.req_pool_indices,
++                    forward_batch.seq_lens,
++                )
+                 metadata.cache_seqlens_int32 = (
+-                    forward_batch.seq_lens + num_tokens_per_req
++                    verify_seq_lens + num_tokens_per_req
+                 ).to(torch.int32)
+                 metadata.max_seq_len_q = num_tokens_per_req
+                 metadata.max_seq_len_k = (
+@@ -822,6 +918,11 @@
+                 metadata.page_table[:, self.strided_indices] // self.page_size
+             )
+ 
++        if self._draft_kv_ring is not None and metadata.page_table is not None:
++            ring_pt = torch.empty_like(metadata.page_table, dtype=torch.int32)
++            self._fill_ring_page_table(forward_batch.req_pool_indices, ring_pt)
++            metadata.page_table = ring_pt
++
+         self.forward_metadata = metadata
+ 
+     def forward_extend(
+@@ -869,21 +970,6 @@
+         is_hybrid_swa = (
+             layer.sliding_window_size is not None and layer.sliding_window_size > -1
+         )
+-        window_size = (layer.sliding_window_size, 0) if is_hybrid_swa else (-1, -1)
+-
+-        # currently no FP8 KV cache supported
+-        k_descale, v_descale = None, None
+-        # # only use kv scaling if: 1) fp8 kv is explicitly enabled, 2) RadixAttention
+-        # # has corresponding quantization method so that layer.k_scale is not None,
+-        # # 3) layer.head_dim <= 256 since fa3 kernel require fp16 and bf16 data type in this case.
+-        # if self.kv_cache_dtype_str != "auto" and layer.head_dim <= 256:
+-        #     if layer.k_scale is not None:
+-        #         descale_shape = (forward_batch.batch_size, layer.tp_k_head_num)
+-        #         k_descale = layer.k_scale.expand(descale_shape)
+-        #         v_descale = layer.v_scale.expand(descale_shape)
+-        #     q = q.to(self.kv_cache_dtype)
+-        #     q_rope = q_rope.to(self.kv_cache_dtype) if q_rope is not None else None
+-        #     k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
+         # Mirror FlashAttentionBackend: ENCODER_ONLY / bidirectional layers
+         # (DFLASH draft full_attention) are non-causal, not just cross-attention.
+         causal = not (
+@@ -891,6 +977,15 @@
+             or layer.attn_type
+             in (AttentionType.ENCODER_ONLY, AttentionType.DECODER_BIDIRECTIONAL)
+         )
++        right_win = (
++            (0 if causal else layer.sliding_window_size)
++            if self._b70_bidir_swa_fix
++            else 0
++        )
++        window_size = (
++            (layer.sliding_window_size, right_win) if is_hybrid_swa else (-1, -1)
++        )
++        k_descale, v_descale = self._resolve_fp8_descale(layer)
+ 
+         if self.dcp_size > 1:
+             assert not is_hybrid_swa, _DCP_SWA_MSG
+@@ -1617,10 +1712,8 @@
+         # Calculate window size (can be moved to metadata if layer properties don't change)
+         # we don't do layer.sliding_window_size - 1 since in model.get_attention_sliding_window_size() we already - 1
+         # here is two side inclusive
+-        window_size = (
+-            (layer.sliding_window_size, 0)
+-            if layer.sliding_window_size is not None and layer.sliding_window_size > -1
+-            else (-1, -1)
++        is_hybrid_swa = (
++            layer.sliding_window_size is not None and layer.sliding_window_size > -1
+         )
+         # Mirror FlashAttentionBackend: ENCODER_ONLY / bidirectional layers
+         # (DFLASH draft full_attention) are non-causal, not just cross-attention.
+@@ -1629,6 +1722,14 @@
+             or layer.attn_type
+             in (AttentionType.ENCODER_ONLY, AttentionType.DECODER_BIDIRECTIONAL)
+         )
++        right_win = (
++            (0 if causal else layer.sliding_window_size)
++            if self._b70_bidir_swa_fix
++            else 0
++        )
++        window_size = (
++            (layer.sliding_window_size, right_win) if is_hybrid_swa else (-1, -1)
++        )
+ 
+         if self.dcp_size > 1:
+             assert window_size == (-1, -1), _DCP_SWA_MSG
+@@ -1639,18 +1740,7 @@
+         if sinks is not None:
+             kwargs["sinks"] = sinks
+ 
+-        k_descale, v_descale = None, None
+-        # only use kv scaling if: 1) fp8 kv is explicitly enabled, 2) RadixAttention
+-        # has corresponding quantization method so that layer.k_scale is not None,
+-        # 3) layer.head_dim <= 256 since fa3 kernel require fp16 and bf16 data type in this case.
+-        if self.kv_cache_dtype_str != "auto" and layer.head_dim <= 256:
+-            if layer.k_scale is not None:
+-                descale_shape = (forward_batch.batch_size, layer.tp_k_head_num)
+-                k_descale = layer.k_scale.expand(descale_shape)
+-                v_descale = layer.v_scale.expand(descale_shape)
+-            q = q.to(self.kv_cache_dtype)
+-            q_rope = q_rope.to(self.kv_cache_dtype) if q_rope is not None else None
+-            k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
++        k_descale, v_descale = self._resolve_fp8_descale(layer)
+         if not self.use_mla:
+             # Do multi-head attention
+ 
+@@ -2081,10 +2171,15 @@
+         else:
+             # cache_seqlens_int32, cu_seqlens_k, page_table (and swa_page_table)
+             # in one fused Triton launch.
++            eff_seq_lens = (
++                self._ring_seq_lens(forward_mode, req_pool_indices, seq_lens)
++                if (is_verify and self.topk <= 1)
++                else seq_lens
++            )
+             self._set_decode_page_metadata(
+                 metadata=metadata,
+                 req_pool_indices=req_pool_indices,
+-                seq_lens=seq_lens,
++                seq_lens=eff_seq_lens,
+                 seq_len_delta=kv_len_offset,
+             )
+             if getattr(metadata, "spec_decode_page_table", None) is not None:
+@@ -2161,6 +2256,7 @@
+         """
+         max_seq_pages = (metadata.max_seq_len_k + self.page_size - 1) // self.page_size
+         use_swa = self.use_sliding_window_kv_pool
++        ring = self._draft_kv_ring is not None
+         normal_decode_set_metadata(
+             cache_seqlens_int32=metadata.cache_seqlens_int32,
+             cu_seqlens_k=metadata.cu_seqlens_k,
+@@ -2175,7 +2271,11 @@
+             full_to_swa_index_mapping=(
+                 self.token_to_kv_pool.full_to_swa_index_mapping if use_swa else None
+             ),
+-        )
++            skip_page_table=ring,
++        )
++        if ring:
++            bs = int(req_pool_indices.numel())
++            self._fill_ring_page_table(req_pool_indices, metadata.page_table[:bs])
+ 
+     def _init_full_cg_prefill_metadata(
+         self,

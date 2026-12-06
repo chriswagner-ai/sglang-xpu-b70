@@ -1,0 +1,66 @@
+# Dockerfile.qwen4-v6 — Isolated Qwen4-35B-A3B + DFlash2 + Xe2 XPU Layer
+#
+# Purpose:
+#   Builds on top of Golden Stack v6 (`sglang-xpu-b70:golden-v6`) without modifying
+#   the base image. Applies upstream Qwen4 support (#55220), Qwen4 DFlash aux
+#   hidden-state capture (#45142), AutoRound-VL prefix normalization, Vision
+#   content_format="openai", native Xe20 SYCL W4A16 MoE, chunked USM pinned PLE,
+#   and pure-Triton graph-safe QSA on Intel XPU.
+#
+#   Bakes the fused Triton `int4_asym_g32` PLE loader (`patches/qwen4/qwen4_exp_int4_ple.py`)
+#   by default (`ENABLE_INT4_PLE=1`, 100% backward-compatible with BF16, BF16-PLE, and
+#   FP8-PLE checkpoints; pass `--build-arg ENABLE_INT4_PLE=0` to omit).
+#
+# Build Order (from repository root):
+#   1. Build `sglang-xpu-b70:golden-v6` FIRST (`docker/Dockerfile.golden-v6`).
+#   2. Build this layer SECOND:
+#        docker build -f docker/Dockerfile.qwen4-v6 -t sglang-xpu-b70:qwen4-v6 .
+#   Note: Inside RUN below, `patch_sglang_qwen4_xpu.py` MUST execute BEFORE copying
+#   `qwen4_exp_int4_ple.py` over `srt/models/qwen4_exp.py`.
+
+ARG BASE_IMAGE=sglang-xpu-b70:golden-v6
+FROM ${BASE_IMAGE}
+
+ARG ENABLE_INT4_PLE=1
+
+COPY patches/qwen4/patch_sglang_qwen4_xpu.py /tmp/qwen4_patches/patch_sglang_qwen4_xpu.py
+COPY patches/qwen4/qwen4_exp_int4_ple.py /tmp/qwen4_patches/qwen4_exp_int4_ple.py
+
+RUN python3 /tmp/qwen4_patches/patch_sglang_qwen4_xpu.py /sgl-workspace/sglang/python/sglang && \
+    if [[ "${ENABLE_INT4_PLE}" == "1" ]]; then \
+        cp /tmp/qwen4_patches/qwen4_exp_int4_ple.py /sgl-workspace/sglang/python/sglang/srt/models/qwen4_exp.py; \
+    fi && \
+    rm -rf /tmp/qwen4_patches && \
+    python3 -c "\
+import py_compile, pathlib; \
+root = pathlib.Path('/sgl-workspace/sglang/python/sglang'); \
+patched = [ \
+  'kernels/ops/attention/dsv4/fp4_rope_fake_quant.py', \
+  'srt/configs/qwen4_exp.py', \
+  'srt/hf_transformers/common.py', \
+  'srt/hf_transformers/config.py', \
+  'srt/entrypoints/openai/serving_chat.py', \
+  'srt/parser/template_detection.py', \
+  'srt/models/qwen3_5.py', \
+  'srt/arg_groups/model_overrides/qwen4_exp.py', \
+  'srt/models/qwen4_exp.py', \
+  'kernels/ops/embeddings/qwen4_ngram.py', \
+  'kernels/ops/elementwise/qwen4_gate.py', \
+  'kernels/ops/mamba/qwen4_short_conv.py', \
+  'srt/layers/attention/qsa/graph_metadata.py', \
+  'srt/layers/attention/qsa/metadata.py', \
+  'srt/layers/attention/qsa/mqa.py', \
+  'srt/layers/attention/qsa/kernel.py', \
+  'srt/layers/attention/qsa/sparse_attn.py', \
+  'srt/mem_cache/qsa_kv_pool.py', \
+  'srt/layers/attention/qwen_sparse_attn_backend.py', \
+  'srt/layers/quantization/auto_round.py', \
+  'srt/layers/quantization/moe_wna16.py', \
+]; \
+[py_compile.compile(str(root / rel), doraise=True) for rel in patched]; \
+from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig, Qwen4Config, normalize_qwen4_config_dict; \
+assert 'def set_dflash_layers_to_capture' in (root / 'srt/models/qwen4_exp.py').read_text(); \
+assert 'def process_weights_after_loading' in (root / 'srt/layers/quantization/moe_wna16.py').read_text(); \
+assert ('${ENABLE_INT4_PLE}' != '1') or ('class Qwen4ExpInt4AsymG32Embedding' in (root / 'srt/models/qwen4_exp.py').read_text()); \
+print('QWEN4_V6_SMOKE_OK: all 21 patched modules byte-compiled + Qwen4MoeConfig OK (ENABLE_INT4_PLE=${ENABLE_INT4_PLE})') \
+"

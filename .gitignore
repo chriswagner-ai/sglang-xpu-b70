@@ -1,0 +1,31 @@
+# Compiled binaries & build artifacts (zero-binary policy)
+*.so
+*.so.*
+*.o
+*.a
+*.lo
+*.la
+*.dll
+*.dylib
+*.exe
+*.whl
+*.zip
+*.tar
+*.tar.*
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local caches, logs, and sensitive configs
+*.log
+.cache/
+.env
+.privacy-denylist
+build/
+dist/
+*.egg-info/

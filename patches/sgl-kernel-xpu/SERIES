@@ -1,0 +1,2 @@
+09_sgl_kernel_xpu_bar2_p2p_allreduce.patch
+15_sgl_kernel_xpu_gdn_verify_128grf.patch

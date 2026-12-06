@@ -1,0 +1,11 @@
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -1344,7 +1344,7 @@
+             and self.do_tensor_parallel_all_gather
+             and not self.use_attn_tp_group
+             and not self.do_tensor_parallel_all_gather_dp_attn
+-            and logits.is_cuda
++            and (logits.is_cuda or logits.is_xpu)
+             and not (_is_npu or _is_cpu)
+             and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+             and logits.dim() == 2
