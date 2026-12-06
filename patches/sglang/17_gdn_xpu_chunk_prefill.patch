@@ -1,0 +1,33 @@
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_xpu.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_xpu.py
+@@ -1,4 +1,8 @@
++import os
+ import torch
++
++_B70_OPT13_GDN_CHUNK_PREFILL = os.environ.get('B70_OPT13_GDN_CHUNK_PREFILL', '1') == '1'
++_B70_OPT13_GDN_CHUNK_MIN_TOKENS = int(os.environ.get('B70_OPT13_GDN_CHUNK_MIN_TOKENS', '64'))
+ from sgl_kernel import gated_delta_rule, gated_delta_rule_verify
+ from sgl_kernel.mamba import causal_conv1d_update_verify_xpu, causal_conv1d_update_xpu
+ 
+@@ -108,12 +112,21 @@
+         **kwargs,
+     ):
+         a, b = kwargs.get("a"), kwargs.get("b")
++        # [B70][opt-13][1A] Full aligned prefill chunks (e.g. 4096/8192) set
++        # needs_track_state=False and fell into serial O(L) SYCL gated_delta_rule
++        # (-35% TTFT drop). Route long extends via Triton chunk_gated_delta_rule
++        # (handle both 3D [T,H,D] and 4D [1,T,H,D] shapes safely).
++        _total_tokens = int(q.numel() // max(1, q.shape[-2] * q.shape[-1]))
+         if (
+             a is None
+             or b is None
+             or not kwargs.get("inplace_update", True)
+             or kwargs.get("track_state") is not None
+             or kwargs.get("needs_track_state", False)
++            or (
++                _B70_OPT13_GDN_CHUNK_PREFILL
++                and _total_tokens > _B70_OPT13_GDN_CHUNK_MIN_TOKENS
++            )
+         ):
+             if g is None:
+                 g, beta = fused_gdn_gating(kwargs["A_log"], a, b, kwargs["dt_bias"])

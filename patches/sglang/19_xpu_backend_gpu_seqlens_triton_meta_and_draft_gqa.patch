@@ -1,0 +1,404 @@
+--- a/python/sglang/srt/layers/attention/xpu_backend.py
++++ b/python/sglang/srt/layers/attention/xpu_backend.py
+@@ -3,6 +3,78 @@
+ import json
+ import logging
+ import os
++
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _b70_spec_decode_metadata_kernel(
++    cache_seqlens_ptr,
++    page_table_ptr,
++    spec_cache_seqlens_ptr,
++    spec_page_table_ptr,
++    pt_stride_row,
++    spec_pt_stride_row,
++    max_num_pages,
++    page_size: tl.constexpr,
++    Q: tl.constexpr,
++    CAUSAL: tl.constexpr,
++    BLOCK_P: tl.constexpr,
++):
++    b = tl.program_id(0)
++    p_blk = tl.program_id(1)
++    seq_len = tl.load(cache_seqlens_ptr + b)
++    if p_blk == 0:
++        for q in tl.static_range(0, Q):
++            off = (Q - 1 - q) if CAUSAL else 0
++            v = seq_len - off
++            v = tl.where(v < 1, 1, v)
++            tl.store(spec_cache_seqlens_ptr + b * Q + q, v)
++    num_pages = (seq_len + page_size - 1) // page_size
++    num_pages = tl.where(num_pages < 1, 1, num_pages)
++    col_start = p_blk * BLOCK_P
++    if col_start >= num_pages:
++        return
++    cols = col_start + tl.arange(0, BLOCK_P)
++    mask = (cols < num_pages) & (cols < max_num_pages)
++    pages = tl.load(page_table_ptr + b * pt_stride_row + cols, mask=mask, other=0)
++    for q in tl.static_range(0, Q):
++        tl.store(
++            spec_page_table_ptr + (b * Q + q) * spec_pt_stride_row + cols,
++            pages,
++            mask=mask,
++        )
++
++
++def _b70_fill_spec_decode_metadata_triton(
++    cache_seqlens_int32: torch.Tensor,
++    page_table: torch.Tensor,
++    spec_cache_seqlens: torch.Tensor,
++    spec_page_table: torch.Tensor,
++    page_size: int,
++    q_len: int,
++    causal: bool,
++) -> None:
++    bs = cache_seqlens_int32.shape[0]
++    max_num_pages = page_table.shape[1]
++    block_p = 128
++    grid = (bs, triton.cdiv(max_num_pages, block_p))
++    _b70_spec_decode_metadata_kernel[grid](
++        cache_seqlens_int32,
++        page_table,
++        spec_cache_seqlens,
++        spec_page_table,
++        page_table.stride(0),
++        spec_page_table.stride(0),
++        max_num_pages,
++        page_size=page_size,
++        Q=q_len,
++        CAUSAL=causal,
++        BLOCK_P=block_p,
++        num_warps=4,
++    )
++
+ from typing import TYPE_CHECKING, Optional, Tuple
+ 
+ import msgspec
+@@ -307,6 +379,16 @@
+         self._ring_page_cols: Optional[torch.Tensor] = None
+         self._unit_fp8_descale = torch.ones((1,), dtype=torch.float32, device=self.device)
+         self._b70_bidir_swa_fix = os.environ.get('B70_SGLANG_BIDIR_SWA_FIX', '1') == '1'
++        self._b70_gpu_only_seqlens = os.environ.get('B70_OPT13_GPU_ONLY_SEQLENS', '1') == '1'
++        self._b70_draft_gqa = os.environ.get('B70_OPT13_DRAFT_GQA', '1') == '1'
++        self._b70_spec_triton_meta = os.environ.get('B70_OPT13_SPEC_TRITON_META', '1') == '1'
++        if (
++            self._b70_gpu_only_seqlens
++            and not self.is_encoder_decoder
++            and not self.use_mla
++            and self.dcp_size <= 1
++        ):
++            self.needs_cpu_seq_lens = False
+         self._custom_fp8_kv_scales: dict[int, tuple[torch.Tensor, torch.Tensor, float, float]] = {}
+         scales_json_path = os.environ.get('B70_FP8_KV_SCALES_JSON', '').strip()
+         if scales_json_path and not self._is_draft_worker and os.path.isfile(scales_json_path):
+@@ -322,11 +404,13 @@
+                     _vs,
+                 )
+         logger.info(
+-            '[B70][Patch#13] XPU opt-12 backend init: draft=%s kv_dtype=%s bidir_swa_fix=%s custom_fp8_scales=%d',
++            '[B70][opt-13] XPU backend init: draft=%s kv_dtype=%s bidir_swa=%s gpu_only_seqlens=%s needs_cpu=%s draft_gqa=%s',
+             self._is_draft_worker,
+             self.kv_cache_dtype,
+             self._b70_bidir_swa_fix,
+-            len(self._custom_fp8_kv_scales),
++            self._b70_gpu_only_seqlens,
++            getattr(self, 'needs_cpu_seq_lens', True),
++            self._b70_draft_gqa,
+         )
+         try:
+             dev_idx = (
+@@ -357,6 +441,12 @@
+                 self.page_size,
+             )
+ 
++    @staticmethod
++    def _safe_max_seq_len_k(forward_batch: ForwardBatch) -> int:
++        if forward_batch.seq_lens_cpu is not None:
++            return int(forward_batch.seq_lens_cpu.max().item())
++        return int(forward_batch.seq_lens.max().item())
++
+     def _spec_decode_num_splits(
+         self, bs: int, q_len: int, num_kv_heads: int
+     ) -> int:
+@@ -398,6 +488,21 @@
+             ring.pages_per_req,
+             ring.rows_per_req,
+         )
++        if (
++            self._is_draft_worker
++            and self._b70_draft_gqa
++            and self._spec_decode_max_qlen > 1
++            and not self.use_mla
++            and self.page_size in (64, 128)
++        ):
++            logger.info(
++                "[B70][Patch#19][H1b] Draft non-causal Split-KV GQA redirect armed on DFlashDraftKVRing: "
++                "max_qlen=%d, max_splits=%d, xe_cores=%d, page_size=%d",
++                self._spec_decode_max_qlen,
++                self._spec_decode_max_splits,
++                self._xe_cores,
++                self.page_size,
++            )
+ 
+     def _ring_seq_lens(
+         self,
+@@ -504,7 +609,12 @@
+         device = forward_batch.seq_lens.device
+ 
+         if forward_batch.forward_mode.is_decode_or_idle():
+-            lens, lens_cpu = forward_batch.seq_lens, forward_batch.seq_lens_cpu
++            lens = forward_batch.seq_lens
++            lens_cpu = (
++                forward_batch.seq_lens_cpu
++                if forward_batch.seq_lens_cpu is not None
++                else lens.cpu()
++            )
+             seq_lens_q = None
+             metadata.max_seq_len_q = 1
+             metadata.cu_seqlens_q = torch.arange(
+@@ -575,7 +685,7 @@
+                     metadata.cache_seqlens_int32 = (
+                         seqlens_in_batch + (self.speculative_step_id + 1)
+                     ).to(torch.int32)
+-                    metadata.max_seq_len_k = forward_batch.seq_lens_cpu.max().item() + (
++                    metadata.max_seq_len_k = self._safe_max_seq_len_k(forward_batch) + (
+                         self.speculative_step_id + 1
+                     )
+                     metadata.cu_seqlens_q = torch.arange(
+@@ -593,7 +703,7 @@
+                 else:
+                     metadata.cache_seqlens_int32 = (seqlens_in_batch).to(torch.int32)
+                     metadata.max_seq_len_q = self.topk
+-                    metadata.max_seq_len_k = forward_batch.seq_lens_cpu.max().item()
++                    metadata.max_seq_len_k = self._safe_max_seq_len_k(forward_batch)
+                     metadata.cu_seqlens_q = torch.arange(
+                         0,
+                         batch_size * self.topk + 1,
+@@ -644,7 +754,7 @@
+             else:
+                 # Normal Decode
+                 metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
+-                metadata.max_seq_len_k = forward_batch.seq_lens_cpu.max().item()
++                metadata.max_seq_len_k = self._safe_max_seq_len_k(forward_batch)
+                 metadata.cu_seqlens_q = torch.arange(
+                     0, batch_size + 1, dtype=torch.int32, device=device
+                 )
+@@ -675,7 +785,7 @@
+                 ).to(torch.int32)
+                 metadata.max_seq_len_q = num_tokens_per_req
+                 metadata.max_seq_len_k = (
+-                    forward_batch.seq_lens_cpu.max().item() + num_tokens_per_req
++                    self._safe_max_seq_len_k(forward_batch) + num_tokens_per_req
+                 )
+                 metadata.cu_seqlens_q = torch.arange(
+                     0,
+@@ -698,7 +808,7 @@
+             else:
+                 metadata.cache_seqlens_int32 = forward_batch.seq_lens.to(torch.int32)
+                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
+-                metadata.max_seq_len_k = forward_batch.seq_lens_cpu.max().item()
++                metadata.max_seq_len_k = self._safe_max_seq_len_k(forward_batch)
+                 metadata.cu_seqlens_q = torch.arange(
+                     0,
+                     batch_size * self.speculative_num_draft_tokens + 1,
+@@ -801,7 +911,7 @@
+             or forward_batch.forward_mode.is_dllm_extend()
+         ):
+             metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
+-            metadata.max_seq_len_k = forward_batch.seq_lens_cpu.max().item()
++            metadata.max_seq_len_k = self._safe_max_seq_len_k(forward_batch)
+             metadata.cu_seqlens_k = torch.nn.functional.pad(
+                 torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
+             )
+@@ -1126,21 +1236,31 @@
+             _call_cu_seqlens_q = cu_seqlens_q
+             _call_max_seqlen_q = max_seqlen_q
+             _call_causal = causal_arg
++            _b70_draft_gqa_hit = (
++                self._is_draft_worker
++                and self._b70_draft_gqa
++                and self._draft_kv_ring is not None
++                and not _call_causal
++            )
+             if (
+                 self._spec_decode_max_qlen > 1
+-                and not self._is_draft_worker
++                and (not self._is_draft_worker or _b70_draft_gqa_hit)
+                 and self.page_size in (64, 128)
+                 and _call_page_table is not None
+-                and _call_causal
++                and (_call_causal or _b70_draft_gqa_hit)
+                 and not use_cascade_attn
+                 and not use_local_attn
+-                and not is_hybrid_swa
++                and (not is_hybrid_swa or _b70_draft_gqa_hit)
+                 and not layer.is_cross_attention
+                 and bidirectional_block_ids is None
+                 and sinks is None
+                 and forward_batch.forward_mode.is_target_verify()
+                 and self.topk <= 1
+                 and 1 < _call_max_seqlen_q <= self._spec_decode_max_qlen
++                and (
++                    getattr(metadata, "spec_decode_page_table", None) is not None
++                    or not getattr(metadata, "_b70_is_graph", False)
++                )
+             ):
+                 _spec_pt = getattr(metadata, "spec_decode_page_table", None)
+                 if _spec_pt is not None:
+@@ -1165,12 +1285,19 @@
+                             device=_call_cache_seqlens.device,
+                         )
+                         self._spec_offsets_cache[_spec_q] = _offsets
+-                    _call_cache_seqlens = (
+-                        (_call_cache_seqlens.unsqueeze(1) - _offsets.unsqueeze(0))
+-                        .reshape(-1)
+-                        .clamp_(min=1)
+-                        .contiguous()
+-                    )
++                    if _b70_draft_gqa_hit:
++                        _call_cache_seqlens = (
++                            _call_cache_seqlens.repeat_interleave(_spec_q)
++                            .clamp(min=1)
++                            .contiguous()
++                        )
++                    else:
++                        _call_cache_seqlens = (
++                            (_call_cache_seqlens.unsqueeze(1) - _offsets.unsqueeze(0))
++                            .reshape(-1)
++                            .clamp_(min=1)
++                            .contiguous()
++                        )
+                     _call_cu_seqlens_q = torch.arange(
+                         0,
+                         _spec_bs * _spec_q + 1,
+@@ -1939,7 +2066,7 @@
+         }
+         if (
+             self._spec_decode_max_qlen > 1
+-            and not self._is_draft_worker
++            and (not self._is_draft_worker or (self._b70_draft_gqa and self._draft_kv_ring is not None))
+             and not self.use_mla
+             and self.page_size in (64, 128)
+         ):
+@@ -2056,6 +2183,7 @@
+             # Bind static-shape slices of the pre-allocated buffers so the
+             # captured graph always reads from the same storage addresses.
+             metadata = FlashAttentionMetadata()
++            metadata._b70_is_graph = True
+             metadata.cache_seqlens_int32 = self.decode_cuda_graph_metadata[
+                 "cache_seqlens"
+             ][:bs]
+@@ -2066,14 +2194,18 @@
+                 : bs + 1
+             ]
+             metadata.page_table = self.decode_cuda_graph_metadata["page_table"][:bs, :]
++            _b70_allow_draft_spec = (
++                self._is_draft_worker
++                and self._b70_draft_gqa
++                and self._draft_kv_ring is not None
++            )
+             if (
+                 self._spec_decode_max_qlen > 1
+-                and not self._is_draft_worker
++                and (not self._is_draft_worker or _b70_allow_draft_spec)
+                 and not self.use_mla
+                 and self.page_size in (64, 128)
+                 and not self.is_encoder_decoder
+-                and not self.use_sliding_window_kv_pool
+-                and not self.has_swa
++                and (not self.has_swa or self.is_hybrid_swa or _b70_allow_draft_spec)
+                 and is_verify
+                 and self.topk <= 1
+                 and 1 < q_len_per_req <= self._spec_decode_max_qlen
+@@ -2184,34 +2316,51 @@
+             )
+             if getattr(metadata, "spec_decode_page_table", None) is not None:
+                 _spec_q = metadata.spec_decode_q_len
+-                _offsets = self._spec_offsets_cache.get(_spec_q)
+-                if (
+-                    _offsets is None
+-                    or _offsets.device != metadata.cache_seqlens_int32.device
+-                ):
+-                    _offsets = torch.arange(
+-                        _spec_q - 1,
+-                        -1,
+-                        -1,
+-                        dtype=torch.int32,
+-                        device=metadata.cache_seqlens_int32.device,
++                _spec_causal = not self._is_draft_worker
++                if self._b70_spec_triton_meta:
++                    _b70_fill_spec_decode_metadata_triton(
++                        metadata.cache_seqlens_int32,
++                        metadata.page_table,
++                        metadata.spec_decode_cache_seqlens,
++                        metadata.spec_decode_page_table,
++                        page_size=self.page_size,
++                        q_len=_spec_q,
++                        causal=_spec_causal,
++                    )
++                else:
++                    if _spec_causal:
++                        _offsets = self._spec_offsets_cache.get(_spec_q)
++                        if (
++                            _offsets is None
++                            or _offsets.device != metadata.cache_seqlens_int32.device
++                        ):
++                            _offsets = torch.arange(
++                                _spec_q - 1,
++                                -1,
++                                -1,
++                                dtype=torch.int32,
++                                device=metadata.cache_seqlens_int32.device,
++                            )
++                            self._spec_offsets_cache[_spec_q] = _offsets
++                        torch.sub(
++                            metadata.cache_seqlens_int32.unsqueeze(1),
++                            _offsets.unsqueeze(0),
++                            out=metadata.spec_decode_cache_seqlens.view(bs, _spec_q),
++                        )
++                    else:
++                        metadata.spec_decode_cache_seqlens.view(bs, _spec_q).copy_(
++                            metadata.cache_seqlens_int32.unsqueeze(1)
++                        )
++                    metadata.spec_decode_cache_seqlens.clamp_(min=1)
++                    _max_pages = min(
++                        self.max_num_pages,
++                        (metadata.max_seq_len_k + self.page_size - 1) // self.page_size,
++                    )
++                    metadata.spec_decode_page_table.view(
++                        bs, _spec_q, self.max_num_pages
++                    )[:, :, :_max_pages].copy_(
++                        metadata.page_table[:, :_max_pages].unsqueeze(1)
+                     )
+-                    self._spec_offsets_cache[_spec_q] = _offsets
+-                torch.sub(
+-                    metadata.cache_seqlens_int32.unsqueeze(1),
+-                    _offsets.unsqueeze(0),
+-                    out=metadata.spec_decode_cache_seqlens.view(bs, _spec_q),
+-                )
+-                metadata.spec_decode_cache_seqlens.clamp_(min=1)
+-                _max_pages = min(
+-                    self.max_num_pages,
+-                    (metadata.max_seq_len_k + self.page_size - 1) // self.page_size,
+-                )
+-                metadata.spec_decode_page_table.view(
+-                    bs, _spec_q, self.max_num_pages
+-                )[:, :, :_max_pages].copy_(
+-                    metadata.page_table[:, :_max_pages].unsqueeze(1)
+-                )
+ 
+         if self.use_sliding_window_kv_pool:
+             if forward_batch.out_cache_loc is None:
+@@ -2306,6 +2455,7 @@
+         if in_capture and getattr(self, "full_cg_prefill_metadata", None) is None:
+             device = forward_batch.seq_lens.device
+             m = FlashAttentionMetadata()
++            m._b70_is_graph = True
+             m.cache_seqlens_int32 = torch.zeros((bs,), dtype=torch.int32, device=device)
+             m.cu_seqlens_q = torch.zeros((bs + 1,), dtype=torch.int32, device=device)
+             m.cu_seqlens_k = torch.zeros((bs + 1,), dtype=torch.int32, device=device)

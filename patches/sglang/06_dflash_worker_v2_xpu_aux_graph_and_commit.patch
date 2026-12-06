@@ -1,0 +1,70 @@
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -746,6 +746,13 @@
+         self._fused_kv_helper: Optional[object] = None
+         if self._use_fused_kv_materialize:
+             self._init_fused_kv_helper()
++        if is_xpu():
++            try:
++                from sglang.srt.models import dflash as _dflash_mod
++                if hasattr(_dflash_mod, "_b70_maybe_quantize_dflash_model"):
++                    _dflash_mod._b70_maybe_quantize_dflash_model(self.draft_model)
++            except Exception as _qe:
++                logger.warning("Early DFlash2 XPU INT4 quant skipped: %s", _qe)
+ 
+         supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
+         self._use_triton_prepare_block = supports_gpu_triton
+@@ -768,10 +775,10 @@
+         self._aux_graphs = {}
+         self._mamba_commit_buffers = None
+         self._use_commit_metadata = (
+-            is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
++            (is_cuda() or is_xpu()) and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
+         )
+         self._use_aux_graph = (
+-            is_cuda()
++            (is_cuda() or is_xpu())
+             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
+             and self.lilicorr is None
+             and envs.SGLANG_OPT_DFLASH_AUX_GRAPH.get()
+@@ -784,7 +791,8 @@
+         # Side stream only where KV frees wait on it (overlap scheduler, no unified
+         # memory or HiCache), and beside a bound runtime only if it joins the aux.
+         self._aux_overlap = (
+-            self._use_aux_graph
++            is_cuda()
++            and self._use_aux_graph
+             and (self._runtime is None or "join_aux" in self._runtime.bindings)
+             and envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get()
+             and not get_schedule().disable_overlap_schedule
+@@ -2500,21 +2508,24 @@
+                     projected=projected,
+                 )
+ 
+-            stream = torch.cuda.Stream(device=target_hidden.device)
+-            current = torch.cuda.current_stream(target_hidden.device)
++            dev_mod = torch.xpu if target_hidden.is_xpu else torch.cuda
++            stream = dev_mod.Stream(device=target_hidden.device)
++            current = dev_mod.current_stream(target_hidden.device)
+             stream.wait_stream(current)
+             # Warm-up before capture: rewriting only the committed rows is idempotent.
+-            with torch.cuda.stream(stream):
++            with dev_mod.stream(stream):
+                 append()
+             current.wait_stream(stream)
+-            graph = torch.cuda.CUDAGraph()
+-            with torch.cuda.graph(graph, stream=stream):
++            graph = torch.xpu.XPUGraph() if target_hidden.is_xpu else torch.cuda.CUDAGraph()
++            with dev_mod.graph(graph, stream=stream):
+                 append()
+             current.wait_stream(stream)
+             entry = (static, graph)
+             self._aux_graphs[key] = entry
+             logger.info(
+-                "DFLASH aux CUDA graph captured rows=%d", target_hidden.shape[0]
++                "DFLASH aux %s graph captured rows=%d",
++                "XPU" if target_hidden.is_xpu else "CUDA",
++                target_hidden.shape[0],
+             )
+         elif self._batched_small_copy and try_small_copy(
+             list(entry[0][1:]), list(inputs[1:])

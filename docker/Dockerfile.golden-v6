@@ -1,0 +1,173 @@
+# Dockerfile.golden-v6 — Reproducible Intel Arc Pro B70 (BMG-G31 / Xe2) SGLang-XPU Golden Stack v6
+#
+# Purpose:
+#   Builds a complete, self-contained SGLang-XPU Golden Stack v6 container image
+#   with all 22 normalized patches (#01..#19, including BAR2 P2P v0.3.7 and
+#   128-GRF zero-spill GDN verify) and native C++/SYCL extensions baked directly
+#   into the image from pinned upstream commits and SHA-256-verified Intel drivers.
+#
+# Build (from repository root):
+#   docker build -f docker/Dockerfile.golden-v6 -t sglang-xpu-b70:golden-v6 .
+
+FROM ubuntu:24.04
+
+ARG PYTHON_VERSION=3.12
+ARG BUILD_JOBS=12
+ARG DEEP_LEARNING_ESSENTIALS_VERSION=2026.1.3-10
+ARG COMPUTE_RUNTIME_VERSION=26.40.40196.8
+ARG IGC_VERSION=2.42.6+23070
+ARG GMM_VERSION=22.10.2
+ARG LEVEL_ZERO_VERSION=1.34.0
+ARG SGLANG_REPO=https://github.com/sgl-project/sglang.git
+ARG SGLANG_COMMIT=23abe0e4f1550728a376cdf2307aeab0a563384d
+ARG SGL_KERNEL_REPO=https://github.com/sgl-project/sgl-kernel-xpu.git
+ARG SGL_KERNEL_COMMIT=65f1e78d203dfc81f0967c983528ab0793ad5a2e
+ARG TORCH_MEMORY_SAVER_REF=a5c99f11b18ebb8e9fda71a68812e476ae49e417
+ARG XGRAMMAR_VERSION=0.1.33
+ARG ENABLE_HICACHE_SHIM=1
+
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV LANG=C.UTF-8 \
+    DEBIAN_FRONTEND=noninteractive \
+    VIRTUAL_ENV=/opt/venv \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python
+
+# 1. Base OS packages, OpenSSL dev headers (for HiCache native hash), and Intel oneAPI 2026.1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl gpg-agent software-properties-common ca-certificates \
+        build-essential pkg-config gnupg libarchive13 libssl-dev \
+        openssh-server openssh-client wget net-tools git file cmake \
+        python3-dev ninja-build \
+    && curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+        | gpg --dearmor -o /usr/share/keyrings/intel-oneapi-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/intel-oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+        > /etc/apt/sources.list.d/oneAPI.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        "intel-deep-learning-essentials=${DEEP_LEARNING_ESSENTIALS_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. SHA-256-pinned Intel Compute Runtime (NEO), IGC, libigdgmm12, and Level Zero
+RUN add-apt-repository -y ppa:kobuk-team/intel-graphics \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends clinfo intel-metrics-discovery intel-gsc \
+    && mkdir -p /tmp/intel-debs && cd /tmp/intel-debs \
+    && igc_url="https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION%%+*}" \
+    && cr_url="https://github.com/intel/compute-runtime/releases/download/${COMPUTE_RUNTIME_VERSION}" \
+    && l0_url="https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}" \
+    && curl -fsSL -O "${igc_url}/intel-igc-core-2_${IGC_VERSION}_amd64.deb" \
+    && curl -fsSL -O "${igc_url}/intel-igc-opencl-2_${IGC_VERSION}_amd64.deb" \
+    && curl -fsSL -O "${cr_url}/libigdgmm12_${GMM_VERSION}_amd64.deb" \
+    && curl -fsSL -O "${cr_url}/intel-ocloc_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" \
+    && curl -fsSL -O "${cr_url}/intel-opencl-icd_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" \
+    && curl -fsSL -O "${cr_url}/libze-intel-gpu1_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" \
+    && curl -fsSL -O "${l0_url}/libze1_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+    && curl -fsSL -O "${l0_url}/libze-dev_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+    && printf '%s\n' \
+        "e20539632f2d99875d8f8b225d5da58b31f98baa54bb47c6328aa98ec473ab9d  intel-igc-core-2_${IGC_VERSION}_amd64.deb" \
+        "7f5593cf828503ffb8450967768bde9209e22753bc576296e846b5a751011fa3  intel-igc-opencl-2_${IGC_VERSION}_amd64.deb" \
+        "053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  libigdgmm12_${GMM_VERSION}_amd64.deb" \
+        "b2868d6d7958cc5ca28fa9b48a7d39961760ee39ef07673d5b58894dd53d6b4e  intel-ocloc_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" \
+        "96046069e94680b761df6e83ddc64244721178b826e3e1f8af3ca104cfd0c7c2  intel-opencl-icd_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" \
+        "d9c86b2bb195baea6936c2708846cd1fceeadc39bc5e167f728858a5ca6fb86e  libze-intel-gpu1_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" \
+        "45210e4549cd965ad7b9f160eefe53cbcdba01af341bea7ac7ba0aedeeb613ba  libze1_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+        "2813bb3b06d0d8c0f3c771051defabdd74da2e454661cd654ebabcfb5ab21c01  libze-dev_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+        | sha256sum -c - \
+    && apt-get install -y --allow-downgrades ./*.deb \
+    && apt-mark hold libze-intel-gpu1 intel-opencl-icd intel-ocloc libigdgmm12 \
+        intel-igc-core-2 intel-igc-opencl-2 libze1 libze-dev \
+    && cd / && rm -rf /tmp/intel-debs /var/lib/apt/lists/*
+
+# 3. Python 3.12 uv venv + PyTorch XPU 2.14.0 + Triton XPU + build tools
+ENV ONEAPI_ROOT=/opt/intel/oneapi \
+    CMPLR_ROOT=/opt/intel/oneapi/compiler/2026.1 \
+    CCL_ROOT=/opt/intel/oneapi/ccl/2022.1 \
+    MKLROOT=/opt/intel/oneapi/mkl/2026.1 \
+    I_MPI_ROOT=/opt/intel/oneapi/mpi/2021.18 \
+    DPL_ROOT=/opt/intel/oneapi/dpl/2022.13 \
+    UMF_ROOT=/opt/intel/oneapi/umf/1.1 \
+    TCM_ROOT=/opt/intel/oneapi/tcm/1.5 \
+    CCL_CONFIGURATION=cpu_gpu_dpcpp \
+    CCL_CONFIGURATION_PATH="" \
+    FI_PROVIDER_PATH=/opt/intel/oneapi/mpi/2021.18/opt/mpi/libfabric/lib/prov:/usr/lib/x86_64-linux-gnu/libfabric \
+    OCL_ICD_FILENAMES=/opt/intel/oneapi/compiler/2026.1/lib/libintelocl.so \
+    PATH="/opt/venv/bin:/root/.local/bin:/opt/intel/oneapi/mpi/2021.18/bin:/opt/intel/oneapi/mkl/2026.1/bin:/opt/intel/oneapi/compiler/2026.1/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    LD_LIBRARY_PATH="/opt/intel/oneapi/tcm/1.5/lib:/opt/intel/oneapi/umf/1.1/lib:/opt/intel/oneapi/tbb/2023.1/lib/intel64/gcc4.8:/opt/intel/oneapi/pti/1.1/lib:/opt/intel/oneapi/mpi/2021.18/opt/mpi/libfabric/lib:/opt/intel/oneapi/mpi/2021.18/lib:/opt/intel/oneapi/mkl/2026.1/lib:/opt/intel/oneapi/compiler/2026.1/opt/compiler/lib:/opt/intel/oneapi/compiler/2026.1/lib:/opt/intel/oneapi/ccl/2022.1/lib"
+
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
+    && /root/.local/bin/uv venv --python "${PYTHON_VERSION}" --seed "${VIRTUAL_ENV}" \
+    && /root/.local/bin/uv pip install --no-cache \
+        torch==2.14.0+xpu torchvision==0.29.0+xpu torchaudio==2.11.0+xpu triton-xpu \
+        --index-url https://download.pytorch.org/whl/xpu \
+    && /root/.local/bin/uv pip install --no-cache \
+        setuptools wheel ninja cmake scikit-build-core pybind11 \
+        msgspec blake3 py-cpuinfo compressed_tensors gguf partial_json_parser einops tabulate \
+        "setuptools-scm>=8.0"
+
+WORKDIR /sgl-workspace
+
+# 4. Stage patches & build helpers into /opt/b70-sglang
+COPY patches/ /opt/b70-sglang/patches/
+COPY scripts/apply_patches.sh /opt/b70-sglang/scripts/apply_patches.sh
+COPY scripts/build_native_extensions.sh /opt/b70-sglang/scripts/build_native_extensions.sh
+RUN chmod +x /opt/b70-sglang/scripts/apply_patches.sh /opt/b70-sglang/scripts/build_native_extensions.sh
+
+# 5. Clone sgl-kernel-xpu, apply patches #09 & #15 BEFORE building (128-GRF GDN verify), and compile BAR2 P2P
+RUN git clone --filter=blob:none "${SGL_KERNEL_REPO}" /sgl-workspace/sgl-kernel-xpu \
+    && git -C /sgl-workspace/sgl-kernel-xpu checkout "${SGL_KERNEL_COMMIT}" \
+    && /opt/b70-sglang/scripts/apply_patches.sh \
+        --target sgl-kernel-xpu \
+        --sgl-kernel-dir /sgl-workspace/sgl-kernel-xpu \
+    && source /opt/intel/oneapi/setvars.sh --force \
+    && cd /sgl-workspace/sgl-kernel-xpu \
+    && export CMAKE_PREFIX_PATH="$(python3 -c 'import torch; print(torch.utils.cmake_prefix_path)'):${CMAKE_PREFIX_PATH:-}" \
+    && export MAX_JOBS="${BUILD_JOBS}" CMAKE_BUILD_PARALLEL_LEVEL="${BUILD_JOBS}" \
+    && export USE_MLA=OFF USE_QSA=OFF USE_MOE=ON USE_FMHA=ON USE_GDN=ON \
+    && pip install -v --no-cache-dir --no-build-isolation --no-deps \
+        --config-settings=cmake.define.DPCPP_SYCL_TARGET=bmg \
+        --config-settings=cmake.define.USE_MLA=OFF \
+        --config-settings=cmake.define.USE_QSA=OFF \
+        --config-settings=cmake.define.SGL_BUILD_MEM_FILE_LIMIT_GIB=10 \
+        --config-settings=cmake.define.SGL_BUILD_MEM_FILE_LIMIT_FATAL=OFF \
+        -e /sgl-workspace/sgl-kernel-xpu \
+    && /opt/b70-sglang/scripts/build_native_extensions.sh \
+        --only p2p \
+        --sgl-kernel-dir /sgl-workspace/sgl-kernel-xpu \
+    && if [[ "${ENABLE_HICACHE_SHIM}" == "1" ]]; then \
+        /opt/b70-sglang/scripts/build_native_extensions.sh --only hicache; \
+    fi
+
+# 6. Clone sglang, apply patches #01..#19, install editable package, xgrammar, and torch_memory_saver
+RUN git clone --filter=blob:none "${SGLANG_REPO}" /sgl-workspace/sglang \
+    && git -C /sgl-workspace/sglang checkout "${SGLANG_COMMIT}" \
+    && /opt/b70-sglang/scripts/apply_patches.sh \
+        --target sglang \
+        --sglang-dir /sgl-workspace/sglang \
+    && cd /sgl-workspace/sglang/python \
+    && sed -i -E \
+        -e '/"sglang-kernel-xpu[^"]*",?/d' \
+        -e '/^sglang-kernel-xpu = /d' \
+        pyproject_xpu.toml \
+    && cp pyproject_xpu.toml pyproject.toml \
+    && /root/.local/bin/uv pip install --no-cache --no-build-isolation --index-strategy unsafe-best-match -e . \
+        --extra-index-url https://download.pytorch.org/whl/xpu \
+    && /root/.local/bin/uv pip install --no-cache --no-deps "xgrammar==${XGRAMMAR_VERSION}" \
+    && TMS_PLATFORM=xpu pip install --no-cache-dir --no-build-isolation \
+        "git+https://github.com/fzyzcjy/torch_memory_saver.git@${TORCH_MEMORY_SAVER_REF}"
+
+ENV SGL_KERNEL_ARCH=_xe20 \
+    SYCL_UR_USE_LEVEL_ZERO_V2=1 \
+    SYCL_CACHE_PERSISTENT=0
+
+RUN python3 -c "\
+import os, sglang, sgl_kernel, sgl_xpu_p2p_ar; \
+from sgl_kernel.p2p_allreduce import within_p2p_threshold; \
+assert hasattr(sgl_xpu_p2p_ar, 'SLOT_BYTES'); \
+assert callable(within_p2p_threshold); \
+( __import__('hicache_hash_cpp') if '${ENABLE_HICACHE_SHIM}' == '1' else None ); \
+print('GOLDEN_V6_SMOKE_OK:', getattr(sglang, '__version__', 'ok'), 'SLOT_BYTES=', sgl_xpu_p2p_ar.SLOT_BYTES, 'HICACHE_SHIM=${ENABLE_HICACHE_SHIM}') \
+"
+
+CMD ["bash"]

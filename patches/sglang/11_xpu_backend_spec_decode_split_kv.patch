@@ -1,0 +1,267 @@
+--- a/python/sglang/srt/layers/attention/xpu_backend.py
++++ b/python/sglang/srt/layers/attention/xpu_backend.py
+@@ -1,10 +1,14 @@
+ from __future__ import annotations
+ 
++import logging
++import os
+ from typing import TYPE_CHECKING, Optional, Tuple
+ 
+ import msgspec
+ import torch
+ 
++logger = logging.getLogger(__name__)
++
+ from sglang.kernels.ops.attention.metadata import (
+     normal_decode_set_metadata,
+     prepare_swa_spec_page_table_triton,
+@@ -287,6 +291,67 @@
+         # Set with the ids by models whose full-attention layers stay causal.
+         self.bidirectional_sliding_layers_only = False
+ 
++        # Patch #11: Route uniform causal speculative verify (1 < q_len <= max_qlen)
++        # through sgl-kernel-xpu decode::mha_fwd via causal pseudo-batch expansion
++        # (port of vllm-project/vllm-xpu-kernels#455) to unlock GQA packing + Split-KV.
++        self._is_draft_worker = is_draft
++        self._spec_decode_max_qlen = int(
++            os.environ.get("SGLANG_XPU_SPEC_DECODE_MAX_QLEN", "16")
++        )
++        self._spec_decode_max_splits = int(
++            os.environ.get("SGLANG_XPU_SPEC_DECODE_MAX_SPLITS", "4")
++        )
++        self._spec_offsets_cache: dict[int, torch.Tensor] = {}
++        try:
++            dev_idx = (
++                self.device.index
++                if getattr(self.device, "index", None) is not None
++                else 0
++            )
++            props = torch.xpu.get_device_properties(dev_idx)
++            self._xe_cores = max(
++                1,
++                int(getattr(props, "gpu_subslice_count", 0))
++                or (int(getattr(props, "gpu_eu_count", 128)) // 8),
++            )
++        except Exception:
++            self._xe_cores = 16
++        if (
++            self._spec_decode_max_qlen > 1
++            and not self._is_draft_worker
++            and not self.use_mla
++            and self.page_size in (64, 128)
++        ):
++            logger.info(
++                "[B70][Patch#11] XPU spec-decode Split-KV redirect armed: "
++                "max_qlen=%d, max_splits=%d, xe_cores=%d, page_size=%d",
++                self._spec_decode_max_qlen,
++                self._spec_decode_max_splits,
++                self._xe_cores,
++                self.page_size,
++            )
++
++    def _spec_decode_num_splits(
++        self, bs: int, q_len: int, num_kv_heads: int
++    ) -> int:
++        """Select hardware-derived Split-KV partitions for causal pseudo-batch decode.
++
++        Respects deterministic inference (self.num_splits == 1) and
++        SGLANG_XPU_SPEC_DECODE_MAX_SPLITS (default 4: saturates 32 Xe2 cores at
++        bs=1 with 1 resident WG/core for head_dim=256 while automatically scaling
++        down to ns=1 at bs>=4 TP=4 / bs>=2 TP=2 / bs>=1 TP=1; XPUGraph private
++        pool isolation verified bit-exact under eager prefill stress).
++        """
++        if self.num_splits == 1 or self._spec_decode_max_splits <= 1:
++            return 1
++        cur_parallel = max(1, bs * q_len * max(1, num_kv_heads))
++        target_wgs = self._xe_cores
++        if cur_parallel >= target_wgs:
++            return 1
++        raw = (target_wgs + cur_parallel - 1) // cur_parallel
++        ns = 1 << (raw - 1).bit_length()
++        return min(self._spec_decode_max_splits, max(1, ns))
++
+     def _assert_dcp_supported(self):
+         if self.has_swa:
+             raise ValueError(_DCP_SWA_MSG)
+@@ -961,17 +1025,82 @@
+                 )
+                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+ 
++            _call_page_table = page_table
++            _call_cache_seqlens = cache_seqlens
++            _call_cu_seqlens_q = cu_seqlens_q
++            _call_max_seqlen_q = max_seqlen_q
++            _call_causal = causal_arg
++            if (
++                self._spec_decode_max_qlen > 1
++                and not self._is_draft_worker
++                and self.page_size in (64, 128)
++                and _call_page_table is not None
++                and _call_causal
++                and not use_cascade_attn
++                and not use_local_attn
++                and not is_hybrid_swa
++                and not layer.is_cross_attention
++                and bidirectional_block_ids is None
++                and sinks is None
++                and forward_batch.forward_mode.is_target_verify()
++                and self.topk <= 1
++                and 1 < _call_max_seqlen_q <= self._spec_decode_max_qlen
++            ):
++                _spec_pt = getattr(metadata, "spec_decode_page_table", None)
++                if _spec_pt is not None:
++                    _call_page_table = _spec_pt
++                    _call_cache_seqlens = metadata.spec_decode_cache_seqlens
++                    _call_cu_seqlens_q = metadata.spec_decode_cu_seqlens_q
++                    _spec_bs = metadata.spec_decode_bs
++                    _spec_q = metadata.spec_decode_q_len
++                else:
++                    _spec_q = _call_max_seqlen_q
++                    _spec_bs = _call_cache_seqlens.shape[0]
++                    _offsets = self._spec_offsets_cache.get(_spec_q)
++                    if (
++                        _offsets is None
++                        or _offsets.device != _call_cache_seqlens.device
++                    ):
++                        _offsets = torch.arange(
++                            _spec_q - 1,
++                            -1,
++                            -1,
++                            dtype=torch.int32,
++                            device=_call_cache_seqlens.device,
++                        )
++                        self._spec_offsets_cache[_spec_q] = _offsets
++                    _call_cache_seqlens = (
++                        (_call_cache_seqlens.unsqueeze(1) - _offsets.unsqueeze(0))
++                        .reshape(-1)
++                        .clamp_(min=1)
++                        .contiguous()
++                    )
++                    _call_cu_seqlens_q = torch.arange(
++                        0,
++                        _spec_bs * _spec_q + 1,
++                        dtype=torch.int32,
++                        device=_call_cache_seqlens.device,
++                    )
++                    _call_page_table = _call_page_table.repeat_interleave(
++                        _spec_q, dim=0
++                    ).contiguous()
++                _call_max_seqlen_q = 1
++                _call_causal = False
++                kwargs["num_splits"] = self._spec_decode_num_splits(
++                    _spec_bs, _spec_q, layer.tp_k_head_num
++                )
++
+             result = flash_attn_with_kvcache(
+                 q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                 k_cache=key_cache,
+                 v_cache=value_cache,
+-                page_table=page_table,
+-                cache_seqlens=cache_seqlens,
+-                cu_seqlens_q=cu_seqlens_q,
++                page_table=_call_page_table,
++                cache_seqlens=_call_cache_seqlens,
++                cu_seqlens_q=_call_cu_seqlens_q,
+                 cu_seqlens_k_new=None,
+-                max_seqlen_q=max_seqlen_q,
++                max_seqlen_q=_call_max_seqlen_q,
+                 softmax_scale=layer.scaling,
+-                causal=causal_arg,
++                causal=_call_causal,
+                 window_size=window_size,
+                 softcap=layer.logit_cap,
+                 # Only Gemma-3 image batches set this; omitting it otherwise keeps
+@@ -1717,6 +1846,22 @@
+                 0, self.max_kv_len, self.page_size, device=self.device
+             ),
+         }
++        if (
++            self._spec_decode_max_qlen > 1
++            and not self._is_draft_worker
++            and not self.use_mla
++            and self.page_size in (64, 128)
++        ):
++            max_exp_bs = max(max_num_tokens, max_bs * self._spec_decode_max_qlen)
++            self.decode_cuda_graph_metadata["spec_cu_seqlens_q"] = torch.arange(
++                0, max_exp_bs + 1, dtype=torch.int32, device=self.device
++            )
++            self.decode_cuda_graph_metadata["spec_cache_seqlens"] = torch.zeros(
++                max_exp_bs, dtype=torch.int32, device=self.device
++            )
++            self.decode_cuda_graph_metadata["spec_page_table"] = torch.zeros(
++                max_exp_bs, self.max_num_pages, dtype=torch.int32, device=self.device
++            )
+         if self.use_sliding_window_kv_pool:
+             self.decode_cuda_graph_metadata["swa_page_table"] = torch.zeros(
+                 max_bs, self.max_num_pages, dtype=torch.int32, device=self.device
+@@ -1830,6 +1975,33 @@
+                 : bs + 1
+             ]
+             metadata.page_table = self.decode_cuda_graph_metadata["page_table"][:bs, :]
++            if (
++                self._spec_decode_max_qlen > 1
++                and not self._is_draft_worker
++                and not self.use_mla
++                and self.page_size in (64, 128)
++                and not self.is_encoder_decoder
++                and not self.use_sliding_window_kv_pool
++                and not self.has_swa
++                and is_verify
++                and self.topk <= 1
++                and 1 < q_len_per_req <= self._spec_decode_max_qlen
++                and "spec_page_table" in self.decode_cuda_graph_metadata
++                and (bs * q_len_per_req)
++                <= self.decode_cuda_graph_metadata["spec_cache_seqlens"].shape[0]
++            ):
++                exp_bs = bs * q_len_per_req
++                metadata.spec_decode_cu_seqlens_q = self.decode_cuda_graph_metadata[
++                    "spec_cu_seqlens_q"
++                ][: exp_bs + 1]
++                metadata.spec_decode_cache_seqlens = self.decode_cuda_graph_metadata[
++                    "spec_cache_seqlens"
++                ][:exp_bs]
++                metadata.spec_decode_page_table = self.decode_cuda_graph_metadata[
++                    "spec_page_table"
++                ][:exp_bs, :]
++                metadata.spec_decode_bs = bs
++                metadata.spec_decode_q_len = q_len_per_req
+             if self.use_sliding_window_kv_pool:
+                 # Bind SWA page table slice so the graph captures the right tensor.
+                 metadata.swa_page_table = self.decode_cuda_graph_metadata[
+@@ -1914,6 +2086,36 @@
+                 seq_lens=seq_lens,
+                 seq_len_delta=kv_len_offset,
+             )
++            if getattr(metadata, "spec_decode_page_table", None) is not None:
++                _spec_q = metadata.spec_decode_q_len
++                _offsets = self._spec_offsets_cache.get(_spec_q)
++                if (
++                    _offsets is None
++                    or _offsets.device != metadata.cache_seqlens_int32.device
++                ):
++                    _offsets = torch.arange(
++                        _spec_q - 1,
++                        -1,
++                        -1,
++                        dtype=torch.int32,
++                        device=metadata.cache_seqlens_int32.device,
++                    )
++                    self._spec_offsets_cache[_spec_q] = _offsets
++                torch.sub(
++                    metadata.cache_seqlens_int32.unsqueeze(1),
++                    _offsets.unsqueeze(0),
++                    out=metadata.spec_decode_cache_seqlens.view(bs, _spec_q),
++                )
++                metadata.spec_decode_cache_seqlens.clamp_(min=1)
++                _max_pages = min(
++                    self.max_num_pages,
++                    (metadata.max_seq_len_k + self.page_size - 1) // self.page_size,
++                )
++                metadata.spec_decode_page_table.view(
++                    bs, _spec_q, self.max_num_pages
++                )[:, :, :_max_pages].copy_(
++                    metadata.page_table[:, :_max_pages].unsqueeze(1)
++                )
+ 
+         if self.use_sliding_window_kv_pool:
+             if forward_batch.out_cache_loc is None:

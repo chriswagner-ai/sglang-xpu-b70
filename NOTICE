@@ -1,0 +1,13 @@
+Intel Arc Pro B70 SGLang-XPU Patch Suite (sglang-xpu-b70)
+Licensed under the Apache License, Version 2.0.
+
+This repository is an unofficial community engineering patch suite and is not
+affiliated with, endorsed by, or sponsored by Intel Corporation, the SGLang
+project, or the Qwen team.
+
+Upstream Attribution & Reference Baselines:
+- `sgl-project/sglang` (Apache License 2.0) — base commit `23abe0e4f1550728a376cdf2307aeab0a563384d`
+  including reference patches derived from community/upstream PRs `#55220` and `#45142`.
+- `sgl-project/sgl-kernel-xpu` (Apache License 2.0) — base commit `65f1e78d203dfc81f0967c983528ab0793ad5a2e`.
+- `fzyzcjy/torch_memory_saver` (Apache License 2.0) — base commit `a5c99f11b18ebb8e9fda71a68812e476ae49e417`.
+- `Qwen/Qwen4-35B-A3B` (Apache License 2.0) — target architecture for Qwen4-XPU & `int4_asym_g32` PLE tooling.

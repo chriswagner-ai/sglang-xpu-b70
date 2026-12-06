@@ -1,0 +1,143 @@
+--- a/python/sglang/srt/distributed/parallel_state.py
++++ b/python/sglang/srt/distributed/parallel_state.py
+@@ -197,6 +197,114 @@
+ 
+ _groups: Dict[str, Callable[[], Optional["GroupCoordinator"]]] = {}
+ 
++# Patch #12: Fixed-address XPU staging buffers for eager oneCCL collectives.
++# Intel oneCCL (`CCL_ZE_CACHE_OPEN_IPC_HANDLES=1`, default; `=0` deadlocks per
++# oneCCL#212) caches every unique Level Zero USM pointer ever passed to
++# `zeMemOpenIpcHandle`, pinning temporary prefill activation segments in VRAM
++# permanently (+1.7-5.3 GiB across varying prefill lengths -> xe TTM thrash).
++# Staging eager collectives through a single fixed-address per-device buffer
++# gives 100% IPC handle cache hit rate and 0 MiB per-shape VRAM growth.
++_B70_ONECCL_STATIC_STAGE_ENABLED = (
++    os.environ.get("B70_ONECCL_STATIC_STAGE", "1") == "1"
++)
++_B70_ONECCL_AR_STAGE_BYTES = (
++    max(16, int(os.environ.get("B70_ONECCL_STAGE_MB", "96"))) * 1024 * 1024
++)
++_B70_ONECCL_AG_IN_MB_ENV = os.environ.get("B70_ONECCL_AG_IN_MB", "")
++_B70_ONECCL_AR_BUFS: Dict[int, torch.Tensor] = {}
++_B70_ONECCL_AG_BUFS: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
++
++
++def _b70_xpu_oneccl_all_reduce_staged(
++    input_: torch.Tensor, device_group: ProcessGroup
++) -> bool:
++    if (
++        not _B70_ONECCL_STATIC_STAGE_ENABLED
++        or input_.device.type != "xpu"
++        or input_.numel() == 0
++        or torch.xpu.is_current_stream_capturing()
++    ):
++        return False
++    dev_idx = input_.device.index if input_.device.index is not None else 0
++    buf = _B70_ONECCL_AR_BUFS.get(dev_idx)
++    if buf is None:
++        buf = torch.empty(
++            (_B70_ONECCL_AR_STAGE_BYTES,), dtype=torch.uint8, device=input_.device
++        )
++        _B70_ONECCL_AR_BUFS[dev_idx] = buf
++        logger.info(
++            "[B70][Patch#12] oneCCL static IPC staging AR buffer armed on xpu:%d (%d MiB)",
++            dev_idx,
++            _B70_ONECCL_AR_STAGE_BYTES // (1024 * 1024),
++        )
++    elem_size = input_.element_size()
++    max_elems = _B70_ONECCL_AR_STAGE_BYTES // elem_size
++    if max_elems <= 0:
++        return False
++    flat = input_.contiguous().view(-1)
++    total = flat.numel()
++    for off in range(0, total, max_elems):
++        n = min(max_elems, total - off)
++        stage = buf[: n * elem_size].view(flat.dtype)
++        stage.copy_(flat[off : off + n])
++        torch.distributed.all_reduce(stage, group=device_group)
++        flat[off : off + n].copy_(stage)
++    if flat.data_ptr() != input_.data_ptr():
++        input_.copy_(flat.view_as(input_))
++    return True
++
++
++def _b70_xpu_oneccl_all_gather_staged(
++    output: torch.Tensor,
++    input_: torch.Tensor,
++    world_size: int,
++    device_group: ProcessGroup,
++) -> bool:
++    if (
++        not _B70_ONECCL_STATIC_STAGE_ENABLED
++        or input_.device.type != "xpu"
++        or output.device.type != "xpu"
++        or input_.numel() == 0
++        or torch.xpu.is_current_stream_capturing()
++    ):
++        return False
++    ag_in_bytes = (
++        max(8, int(_B70_ONECCL_AG_IN_MB_ENV)) * 1024 * 1024
++        if _B70_ONECCL_AG_IN_MB_ENV
++        else min(48, max(16, 128 // max(1, world_size))) * 1024 * 1024
++    )
++    in_bytes = input_.numel() * input_.element_size()
++    out_bytes = output.numel() * output.element_size()
++    if in_bytes > ag_in_bytes or out_bytes != in_bytes * world_size:
++        return False
++    dev_idx = input_.device.index if input_.device.index is not None else 0
++    key = (dev_idx, world_size)
++    pair = _B70_ONECCL_AG_BUFS.get(key)
++    if pair is None:
++        in_buf = torch.empty(
++            (ag_in_bytes,), dtype=torch.uint8, device=input_.device
++        )
++        out_buf = torch.empty(
++            (ag_in_bytes * world_size,),
++            dtype=torch.uint8,
++            device=input_.device,
++        )
++        pair = (in_buf, out_buf)
++        _B70_ONECCL_AG_BUFS[key] = pair
++        logger.info(
++            "[B70][Patch#12] oneCCL static IPC staging AG buffers armed on xpu:%d (in=%d MiB, out=%d MiB)",
++            dev_idx,
++            ag_in_bytes // (1024 * 1024),
++            (ag_in_bytes * world_size) // (1024 * 1024),
++        )
++    in_buf, out_buf = pair
++    in_view = in_buf[:in_bytes].view(input_.dtype).view(input_.shape)
++    out_view = out_buf[:out_bytes].view(output.dtype).view(output.shape)
++    in_view.copy_(input_.contiguous())
++    all_gather_single(out_view, in_view, group=device_group)
++    output.copy_(out_view)
++    return True
++
+ 
+ def _register_group(group: "GroupCoordinator") -> None:
+     _groups[group.unique_name] = weakref.ref(group)
+@@ -1167,6 +1275,11 @@
+         ):
+             torch_symm_mem_comm.all_reduce(input_, out=input_)
+         else:
++            if (
++                self.xpu_communicator is not None
++                and _b70_xpu_oneccl_all_reduce_staged(input_, self.device_group)
++            ):
++                return
+             torch.distributed.all_reduce(input_, group=self.device_group)
+ 
+     def reduce_scatter_along_dim(
+@@ -1432,6 +1545,13 @@
+         ):
+             torch.ops.sgl_kernel.shm_allgather_into_tensor(output, input)
+         else:
++            if (
++                self.xpu_communicator is not None
++                and _b70_xpu_oneccl_all_gather_staged(
++                    output, input, self.world_size, self.device_group
++                )
++            ):
++                return
+             all_gather_single(output, input, group=self.device_group)
+ 
+     def _has_aiter_custom_all_gather(self) -> bool:

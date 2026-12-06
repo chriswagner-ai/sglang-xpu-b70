@@ -1,0 +1,71 @@
+--- a/python/sglang/srt/layers/attention/xpu_backend.py
++++ b/python/sglang/srt/layers/attention/xpu_backend.py
+@@ -243,12 +243,23 @@
+                 "graph decode path cannot run the varlen KV gather."
+             )
+         if self.page_size == 1:
++            from sglang.srt.runtime_context import attention_backends
+             from sglang.srt.model_executor.cuda_graph_config import (
++                Backend,
+                 cuda_graph_fully_disabled,
+             )
+ 
++            _prefill_b, _decode_b = attention_backends()
++            _this_captures_decode = (
++                model_runner.is_draft_worker
++                and model_runner.draft_attention_backend == "intel_xpu"
++            ) or (not model_runner.is_draft_worker and _decode_b == "intel_xpu")
++            _graphs_off_for_this = cuda_graph_fully_disabled() or (
++                not _this_captures_decode
++                and get_exec().graph.cuda_graph_config.prefill.backend == Backend.DISABLED
++            )
+             _check_page_size_1_graph_compat(
+-                use_mla=self.use_mla, graphs_disabled=cuda_graph_fully_disabled()
++                use_mla=self.use_mla, graphs_disabled=_graphs_off_for_this
+             )
+ 
+         is_draft = model_runner.is_draft_worker
+@@ -1843,27 +1854,27 @@
+         req_pool_indices = req_pool_indices[:bs]
+ 
+         metadata = self.decode_cuda_graph_metadata[bs]
+-        max_len = (
+-            seq_lens_cpu.max().item()
+-            if seq_lens_cpu is not None
+-            else seq_lens.max().item()
+-        )
+-        metadata.max_seq_len_k = max_len + kv_len_offset
++        if seq_lens_cpu is not None:
++            metadata.max_seq_len_k = int(seq_lens_cpu.max().item()) + kv_len_offset
++        elif in_capture or (self.is_encoder_decoder and forward_batch.encoder_lens is not None):
++            metadata.max_seq_len_k = int(seq_lens.max().item()) + kv_len_offset
++        else:
++            metadata.max_seq_len_k = metadata.page_table.shape[1] * self.page_size
+ 
+         # target-verify and draft-extend pack multiple query rows per request;
+-        # rebuild cu_seqlens_q as a strided ramp (0, q, 2q, ...). Plain/draft
+-        # decode keep the identity ramp already stored in the pre-allocated buffer.
++        # rebuild cu_seqlens_q once at capture time (or eager), avoiding redundant arange+copy on replay.
+         if q_len_per_req > 1:
+             metadata.max_seq_len_q = q_len_per_req
+-            metadata.cu_seqlens_q[: bs + 1].copy_(
+-                torch.arange(
+-                    0,
+-                    (bs + 1) * q_len_per_req,
+-                    q_len_per_req,
+-                    dtype=torch.int32,
+-                    device=metadata.cu_seqlens_q.device,
++            if in_capture:
++                metadata.cu_seqlens_q[: bs + 1].copy_(
++                    torch.arange(
++                        0,
++                        (bs + 1) * q_len_per_req,
++                        q_len_per_req,
++                        dtype=torch.int32,
++                        device=metadata.cu_seqlens_q.device,
++                    )
+                 )
+-            )
+         else:
+             metadata.max_seq_len_q = 1
+ 

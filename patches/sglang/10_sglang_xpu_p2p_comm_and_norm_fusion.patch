@@ -1,0 +1,204 @@
+diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
+--- a/python/sglang/srt/distributed/parallel_state.py
++++ b/python/sglang/srt/distributed/parallel_state.py
+@@ -582,8 +582,37 @@
+             self.hpu_communicator = HpuCommunicator(group=self.device_group)
+ 
+         self.xpu_communicator: Optional[XpuCommunicator] = None
++        self._b70_xpu_p2p_active: bool = False
+         if use_xpu_communicator and self.world_size > 1:
+             self.xpu_communicator = XpuCommunicator(group=self.device_group)
++            if self.world_size in (2, 4):
++                try:
++                    from sgl_kernel.p2p_allreduce import is_xpu_p2p_ready, maybe_init_xpu_p2p
++
++                    # Pre-warm oneCCL (both all_reduce and all_gather) eagerly on the primary TP group
++                    # BEFORE opening Level-Zero BAR2 IPC handles or entering XPUGraph capture.
++                    if group_name == "tp" and not is_xpu_p2p_ready(self.world_size):
++                        _warm_in = torch.zeros((16,), dtype=torch.int32, device=self.device)
++                        _warm_out = torch.empty(
++                            (16 * self.world_size,), dtype=torch.int32, device=self.device
++                        )
++                        torch.distributed.all_reduce(_warm_in, group=self.device_group)
++                        torch.distributed.all_gather_into_tensor(
++                            _warm_out, _warm_in, group=self.device_group
++                        )
++                        torch.xpu.synchronize(self.device)
++                        del _warm_in, _warm_out
++
++                    self._b70_xpu_p2p_active = maybe_init_xpu_p2p(
++                        self.cpu_group,
++                        self.rank_in_group,
++                        self.world_size,
++                        self.device,
++                        self.ranks,
++                        group_name,
++                    )
++                except Exception as e:
++                    logger.warning(f"[B70] XPU BAR2 P2P init skipped for {group_name}: {e}")
+ 
+         # Create message queue
+         from sglang.srt.distributed.device_communicators.shm_broadcast import (
+@@ -749,6 +778,13 @@
+         if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
+             return self.hpu_communicator.all_reduce(input_)
+ 
++        if self._b70_xpu_p2p_active and not torch.compiler.is_compiling():
++            from sgl_kernel.p2p_allreduce import try_xpu_p2p_allreduce
++
++            p2p_out = try_xpu_p2p_allreduce(input_)
++            if p2p_out is not None:
++                return p2p_out
++
+         if self.xpu_communicator is not None and not self.xpu_communicator.disabled:
+             # Route through inplace_all_reduce custom op so Dynamo treats this as
+             # an opaque call and does not decompose it into _c10d_functional primitives
+@@ -1113,6 +1149,13 @@
+         return out
+ 
+     def _all_reduce_in_place(self, input_: torch.Tensor) -> None:
++        if self._b70_xpu_p2p_active:
++            from sgl_kernel.p2p_allreduce import try_xpu_p2p_allreduce
++
++            p2p_out = try_xpu_p2p_allreduce(input_)
++            if p2p_out is not None:
++                input_.copy_(p2p_out)
++                return
+         pynccl_comm = self.get_available_pynccl_comm()
+         torch_symm_mem_comm = self.torch_symm_mem_comm
+         if pynccl_comm is not None and not pynccl_comm.disabled:
+@@ -2530,6 +2573,9 @@
+             pg_options = get_torch_distributed_pg_options()
+ 
+         # this backend is used for WORLD
++        if _is_xpu and distributed_init_method and "127.0.0.1" in distributed_init_method:
++            os.environ.setdefault("FI_TCP_IFACE", "lo")
++            os.environ.setdefault("FI_PROVIDER", "tcp")
+         torch.distributed.init_process_group(
+             backend=backend,
+             init_method=distributed_init_method,
+diff --git a/python/sglang/srt/layers/layer_boundary/residual/add_norm.py b/python/sglang/srt/layers/layer_boundary/residual/add_norm.py
+--- a/python/sglang/srt/layers/layer_boundary/residual/add_norm.py
++++ b/python/sglang/srt/layers/layer_boundary/residual/add_norm.py
+@@ -185,6 +185,32 @@
+     )
+ 
+ 
++import os as _b70_p2p_os
++
++
++def xpu_p2p_ar_fusion_applies(input_tensor: torch.Tensor) -> bool:
++    if not input_tensor.is_xpu:
++        return False
++    if _b70_p2p_os.environ.get("B70_P2P_ALLREDUCE", "1") != "1":
++        return False
++    if _b70_p2p_os.environ.get("B70_P2P_FUSED_AR_NORM", "1") != "1":
++        return False
++    if is_dp_attention_enabled():
++        return False
++    if input_tensor.dim() < 1 or input_tensor.shape[-1] <= 0:
++        return False
++    try:
++        from sgl_kernel.p2p_allreduce import is_xpu_p2p_ready, within_p2p_threshold
++    except ImportError:
++        return False
++    tp_size = get_parallel().tp_size
++    if tp_size not in (2, 4) or not is_xpu_p2p_ready(tp_size):
++        return False
++    rows = input_tensor.numel() // input_tensor.shape[-1]
++    nbytes = input_tensor.numel() * input_tensor.element_size()
++    return within_p2p_threshold(rows, nbytes, tp_size)
++
++
+ def _update_and_read_residual_plain(
+     norm, hidden_states, residual, post_residual_addition
+ ):
+diff --git a/python/sglang/srt/layers/layer_boundary/fusions/allreduce.py b/python/sglang/srt/layers/layer_boundary/fusions/allreduce.py
+--- a/python/sglang/srt/layers/layer_boundary/fusions/allreduce.py
++++ b/python/sglang/srt/layers/layer_boundary/fusions/allreduce.py
+@@ -30,6 +30,7 @@
+     NormQuantReadout,
+     aiter_ar_fusion_applies,
+     flashinfer_ar_fusion_applies,
++    xpu_p2p_ar_fusion_applies,
+ )
+ from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
+ from sglang.srt.layers.moe import post_experts_reduction_group
+@@ -106,6 +107,7 @@
+     if not (
+         aiter_ar_fusion_applies(hidden_states, forward_batch)
+         or flashinfer_ar_fusion_applies(hidden_states.shape[0])
++        or xpu_p2p_ar_fusion_applies(hidden_states)
+     ):
+         return None
+     if fuses_quant:
+@@ -180,11 +182,14 @@
+ 
+ 
+ def flashinfer_preserves_residual(value, forward_batch):
+-    """The CUDA wrapper returns a fresh residual, including backend fallback."""
++    """The CUDA/XPU wrapper returns a fresh residual, including backend fallback."""
+     return (
+         not _use_aiter
+         and get_parallel().attn_tp_size > 1
+-        and flashinfer_ar_fusion_applies(value.shape[0])
++        and (
++            flashinfer_ar_fusion_applies(value.shape[0])
++            or xpu_p2p_ar_fusion_applies(value)
++        )
+     )
+ 
+ 
+@@ -196,11 +201,12 @@
+     *,
+     use_attn_tp_group: bool = True,
+ ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+-    """The attention-TP all-reduce, residual add and norm in one aiter or
+-    flashinfer kernel; None when neither takes the batch."""
++    """The attention-TP all-reduce, residual add and norm in one aiter,
++    flashinfer or sgl_kernel XPU BAR2 P2P kernel; None when none takes the batch."""
+     if not (
+         aiter_ar_fusion_applies(hidden_states, forward_batch)
+         or flashinfer_ar_fusion_applies(hidden_states.shape[0])
++        or xpu_p2p_ar_fusion_applies(hidden_states)
+     ):
+         return None
+     return plan.norm.forward_with_allreduce_fusion(
+diff --git a/python/sglang/srt/layers/layernorm.py b/python/sglang/srt/layers/layernorm.py
+--- a/python/sglang/srt/layers/layernorm.py
++++ b/python/sglang/srt/layers/layernorm.py
+@@ -230,6 +230,34 @@
+             if post_residual_addition is not None:
+                 residual = residual + post_residual_addition
+ 
++            if x.is_xpu:
++                try:
++                    from sgl_kernel.p2p_allreduce import (
++                        try_xpu_p2p_allreduce_add_rmsnorm,
++                    )
++                except ImportError:
++                    try_xpu_p2p_allreduce_add_rmsnorm = None
++                if try_xpu_p2p_allreduce_add_rmsnorm is not None:
++                    w_off = 1.0 if isinstance(norm_module, GemmaRMSNorm) else 0.0
++                    fused_xpu = try_xpu_p2p_allreduce_add_rmsnorm(
++                        x,
++                        residual,
++                        norm_module.weight.data,
++                        norm_module.variance_epsilon,
++                        weight_offset=w_off,
++                        expected_world_size=world_size,
++                        force_fp8_wire=False,
++                    )
++                    if fused_xpu is not None:
++                        return fused_xpu
++                if use_attn_tp_group:
++                    x = attention_tensor_model_parallel_all_reduce(x)
++                else:
++                    x = deferred_post_experts_all_reduce(x)
++                if post_residual_addition is None:
++                    residual = residual.clone()
++                return norm_module.forward(x, residual, None)
++
+             # Prefer AITER fused AR+RMSNorm when enabled on AMD.
+             if _use_aiter:
+                 fused_result = tensor_model_parallel_fused_allreduce_rmsnorm(
