@@ -61,7 +61,7 @@ sglang-xpu-b70/
 └── docs/
     ├── PATCH_CATALOG.md            # Detailed 3-tier patch breakdown & native C++/SYCL build guide
     ├── UPSTREAM_PR_PLAN.md         # 6-batch upstream PR decomposition
-    └── BENCHMARKS_AND_GUARDRAILS.md
+    └── BENCHMARKS_AND_GUARDRAILS.md # Summary tables (raw per-run JSONs in benchmarks/golden_v6_vs_stock_opt0/)
 ```
 
 ---

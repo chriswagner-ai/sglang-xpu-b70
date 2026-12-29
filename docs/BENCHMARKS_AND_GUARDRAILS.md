@@ -6,7 +6,8 @@ All measurements below were collected on `4x Intel Arc Pro B70` (`BMG-G31` / Xe2
 
 ## 1. Golden Stack v6 (`22` Patches) vs. Zero-Patch Stock (`0` Patches)
 
-**Model:** `Qwen3.8-27B-GPTQ-Int4` + `DFlash2` (`block_size=8`) | **Stack:** `sglang@23abe0e4f` + `sgl-kernel-xpu@65f1e78d`, `NEO 26.40.40196.8`, `IGC 2.42.6`, `Level Zero 1.34.0`.
+**Model:** `Qwen3.8-27B-GPTQ-Int4` + `DFlash2` (`block_size=8`, enabled on **both** Zero-Patch Stock and Golden Stack v6) | **Stack:** `sglang@23abe0e4f` + `sgl-kernel-xpu@65f1e78d`, `NEO 26.40.40196.8`, `IGC 2.42.6`, `Level Zero 1.34.0`.  
+**Primary Per-Run JSONs (`TP=1/2/4`, incl. boot `server_args`):** [`../benchmarks/golden_v6_vs_stock_opt0/`](../benchmarks/golden_v6_vs_stock_opt0/README.md) ([`stock_opt0_tp4.json`](../benchmarks/golden_v6_vs_stock_opt0/stock_opt0_tp4.json) vs. [`golden_v6_opt13_tp4.json`](../benchmarks/golden_v6_vs_stock_opt0/golden_v6_opt13_tp4.json)).
 
 | Topology | Metric | Zero-Patch Stock (`0` Patches) | Golden Stack v6 (`22` Patches) | Gain |
 | :---: | :--- | :---: | :---: | :---: |
