@@ -127,6 +127,11 @@ Before committing changes, run the fail-closed 5-gate hygiene check:
 python3 scripts/audit_repo_hygiene.py
 ```
 
+### Companion Agent Skill & Sibling Stack
+
+- **[`llm-xpu-optimization-skill`](https://github.com/chriswagner-ai/llm-xpu-optimization-skill)** ([**Interactive 38-Path Web Atlas**](https://chriswagner-ai.github.io/llm-xpu-optimization-skill/)) — Drop-in `SKILL.md` + zero-dependency `< 5 ms` offline BM25 CLI distilling the 8-layer (`S0..S7`) / 38-path optimization methodology, 9-stage Day-1 causal playbook, and 8-Gate verification rubric behind this stack for local & frontier coding agents.
+- **[`vllm-xpu-b70`](https://github.com/chriswagner-ai/vllm-xpu-b70)** — Companion source-only `vLLM-XPU` patch & 6-engine zero-spill Xe2 ESIMD suite for 1x / 2x / 4x Intel Arc Pro B70.
+
 ---
 
 ## License

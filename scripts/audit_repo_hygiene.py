@@ -158,6 +158,13 @@ def gate1_and_gate2(files: list[pathlib.Path]) -> list[str]:
                         and hit.lower() in ("xen" + "core", "xenco" + "renexus")
                     ):
                         continue
+                    pub_gh = "ch" + "riswagner-ai"
+                    if (
+                        name == "author_handle"
+                        and rel == "README.md"
+                        and (f"https://github.com/{pub_gh}/" in line or f"https://{pub_gh}.github.io/" in line)
+                    ):
+                        continue
                     errors.append(f"[GATE1-LEAK:{name}] {rel}:{lineno} -> {hit!r}")
     return errors
 
