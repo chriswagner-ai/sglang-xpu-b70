@@ -7,9 +7,10 @@ project, or the Qwen team.
 
 Upstream Attribution & Reference Baselines:
 - `sgl-project/sglang` (Apache License 2.0) — base commits `23abe0e4f1550728a376cdf2307aeab0a563384d`
-  (Golden Stack v6, including reference patches derived from community/upstream PRs `#55220` and `#45142`)
-  and `21648df5a9561fe088d68bcde2e5eafcd05fc198` (`main-v8` / `main-v9-esimd` Xe2 ESIMD overlay stack).
+  (Golden Stack v6, including reference patches derived from community/upstream PRs `#55220` and `#45142`),
+  `21648df5a9561fe088d68bcde2e5eafcd05fc198` (`main-v8` / `main-v9-esimd`, `PyTorch 2.14.0+xpu`), and
+  `c04e2116eb6ff48b36f9f64b1ba5809806201d23` (`main-v10-pt216`, `PyTorch 2.16.0+xpu` + `Triton 3.9.1`).
 - `sgl-project/sgl-kernel-xpu` (Apache License 2.0) — base commit `65f1e78d203dfc81f0967c983528ab0793ad5a2e`
-  (Golden Stack v6) and prebuilt `sglang-kernel-xpu==0.9.0` (`main-v8` / `main-v9-esimd`).
+  (Golden Stack v6) and prebuilt `sglang-kernel-xpu==0.9.0` (`main-v8` / `main-v9-esimd` / `main-v10-pt216`).
 - `fzyzcjy/torch_memory_saver` (Apache License 2.0) — base commit `a5c99f11b18ebb8e9fda71a68812e476ae49e417`.
 - `Qwen/Qwen4-35B-A3B` (Apache License 2.0) — target architecture for Qwen4-XPU & `int4_asym_g32` PLE tooling.

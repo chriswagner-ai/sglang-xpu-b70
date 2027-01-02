@@ -13,8 +13,8 @@ An unofficial, strictly source-only (**zero binaries**, **Apache-2.0**) communit
 Rebases all `36` non-destructive `:ro` overlays (`patches/main-v10-pt216/`) and all `7` C++/ESIMD/SYCL extensions (`patches/main-v9-esimd/src/`, **`68/68` BMG AOT kernels verified at `0 B` GRF spill under `icpx 2026.3.1`**) onto upstream `sglang@c04e2116eb6f` (`+597` commits ahead of `v2.0.0`, post-`v1.0.1`), `torch==2.16.0+xpu`, `triton-xpu==3.9.1`, and `oneAPI 2026.2.0` (`oneCCL 2022.2.1`):
 
 - **16/16 solo `ms/step` wins** vs. `v2.0.0` (`PT 2.14`) across all 4 topologies (`TP=1 dflash2`, `TP=1 none`, `TP=2 dflash2 + HiCache=1`, `TP=4 dflash2`) at **100% bit-exact greedy parity (`12/12` `sha_eq=True`)** and **`0 KiB` DRM/TTM spill**.
-- **`+20.5%` to `+27.1%` faster long-context prefill** (`45K` `TP=1`: `16.72 -> 13.87 s`; `80K` `TP=2`: `19.95 -> 15.91 s`, **`5,022 prefill tok/s`**; `78K` `TP=4`: `20.46 -> 16.10 s`, **`4,842 prefill tok/s`**).
-- **`+17.2%` higher `TP=1` `C=4` concurrency** (`338.6 -> 396.9 tok/s` @ `0.539 J/tok`), **`294.8 tok/s` Code** & **`476.2 tok/s` JSON** on `TP=4`, and **`230–245 MiB` less VRAM per card** (`+3,456` extra L1 KV tokens on `TP=1`: `57,088 -> 60,544`).
+- **`+20.5%` to `+27.1%` faster long-context prefill** (`46.1K` `TP=1`: `16.72 -> 13.87 s`; `79.9K` `TP=2`: `19.95 -> 15.91 s`, **`5,022 prefill tok/s`**; `78.0K` `TP=4`: `20.46 -> 16.10 s`, **`4,842 prefill tok/s`**).
+- **`+17.2%` higher `TP=1` `C=4` concurrency** (`338.6 -> 396.9 tok/s` @ `0.539 J/tok`), **`294.8 tok/s` Code** & **`476.2 tok/s` JSON** on `TP=4`, and **`236–246 MiB` (`0.23–0.24 GiB`) less VRAM per card** (`+3,456` extra L1 KV tokens on `TP=1`: `57,088 -> 60,544`).
 - **5 upstream `PyTorch 2.16.0+xpu` / `SGLang 2027-01-02` compatibility pitfalls fixed out of the box** (documented in full below — including the `oneccl 2022.2.1` / `libfabric 2.6.13` `FI_PROVIDER_PATH` packaging bug).
 
 ### 2. `v2.0.0` (`main-v9-esimd` over `main-v8`, Preserved) — Six Zero-Spill Xe2 ESIMD/SYCL Engines (`sglang@21648df5` + `torch 2.14.0+xpu`)
@@ -44,13 +44,13 @@ Layered non-destructively via `:ro` overlays (`patches/main-v8/` + `patches/main
 
 | Topology & Mode | Workload | `v2.0.0` (`PT 2.14`, `21648df5`) | **`v2.1.0` (`PT 2.16`, `c04e2116`)** | Delta |
 | :--- | :--- | :---: | :---: | :---: |
-| **`TP=1` `dflash2`** (`1x B70`, `45.6K`) | `gen_short_code` (`ms/step` / `tok/s`) | `23.581 ms` (`175.10`) | **`23.406 ms` (`176.41`)** | `-0.175 ms` (`+0.7%`) |
+| **`TP=1` `dflash2`** (`1x B70`, `46.1K`) | `gen_short_code` (`ms/step` / `tok/s`) | `23.581 ms` (`175.10`) | **`23.406 ms` (`176.41`)** | `-0.175 ms` (`+0.7%`) |
 | | `short_json` (`ms` / `tok/s` / `J/tok`) | `22.673` / `281.17` / `0.807` | **`22.503` / `283.29` / `0.792`** | `-0.170 ms` (`-1.9%` J) |
-| | **`45.6K` Cold TTFT / Prefill** | `16.717 s` (`2,758.4 p/s`) | **`13.873 s` (`3,323.8 p/s`)** | **`-2.844 s` (`+20.5%`!)** |
+| | **`46.1K` Cold TTFT / Prefill** | `16.717 s` (`2,758.4 p/s`) | **`13.873 s` (`3,323.8 p/s`)** | **`-2.844 s` (`+20.5%`!)** |
 | | **`C=4` Code (`agg tok/s` / `J/tok`)** | `338.6` (`0.634`) | **`396.9` (`0.539`)** | **`+58.3 tok/s` (`+17.2%`!)** |
-| | VRAM / L1 KV Capacity | `29.85 GiB` (`57,088` tok) | **`29.62 GiB` (`60,544` tok)** | `-235 MiB` (`+3,456` KV) |
-| **`TP=1` `none`** (`1x B70`, `44.4K`) | `gen_short_code` (`ms/step` / `tok/s`) | `13.143 ms` (`76.08`) | **`13.066 ms` (`76.54`)** | `-0.077 ms` (`+0.6%`) |
-| | **`44.4K` Cold TTFT / Prefill** | `16.550 s` (`2,752.3 p/s`) | **`13.701 s` (`3,324.6 p/s`)** | **`-2.849 s` (`+20.8%`!)** |
+| | VRAM / L1 KV Capacity | `29.85 GiB` (`57,088` tok) | **`29.62 GiB` (`60,544` tok)** | `-236 MiB` (`+3,456` KV) |
+| **`TP=1` `none`** (`1x B70`, `45.6K`) | `gen_short_code` (`ms/step` / `tok/s`) | `13.143 ms` (`76.08`) | **`13.066 ms` (`76.54`)** | `-0.077 ms` (`+0.6%`) |
+| | **`45.6K` Cold TTFT / Prefill** | `16.550 s` (`2,752.3 p/s`) | **`13.701 s` (`3,324.6 p/s`)** | **`-2.849 s` (`+20.8%`!)** |
 | | `C=4` Code (`agg tok/s` / `J/tok`) | `236.9` (`0.855`) | **`240.2` (`0.846`)** | `+3.3 tok/s` (`+1.4%`) |
 | **`TP=2` `dflash2` + `HiCache=1`** (`2x B70`, `80K`) | `gen_short_code` (`ms/step` / `tok/s`) | `17.085 ms` (`214.05`) | **`16.593 ms` (`220.40`)** | **`-0.492 ms` (`+3.0%`)** |
 | | `short_json` (`ms` / `tok/s` / `J/tok`) | `15.909` / `400.70` / `1.018` | **`15.739` / `405.06` / `1.001`** | `-0.170 ms` (`+1.1%`) |
@@ -113,7 +113,7 @@ Upgrading SGLang from pre-v1 (`21648df5`, `torch 2.14.0+xpu`) to `c04e2116` (`20
 
 ## Platform Note — Do NVIDIA CUDA / AMD ROCm Users Need These Patches?
 
-- **`main-v9-esimd` (`patches/main-v9-esimd/`), `main-v8`, Golden Stack v6 (`#01..#19`), & `sgl-kernel-xpu/`:** Strictly **Intel XPU / Xe2 (`BMG-G31`)** ESIMD/SYCL kernels, runtime hooks, and BAR2 P2P optimizations (`no-op` / not needed on CUDA or ROCm).
+- **`main-v10-pt216` (`patches/main-v10-pt216/`), `main-v9-esimd` (`patches/main-v9-esimd/`), `main-v8`, Golden Stack v6 (`#01..#19`), & `sgl-kernel-xpu/`:** Strictly **Intel XPU / Xe2 (`BMG-G31`)** ESIMD/SYCL kernels, runtime hooks, and BAR2 P2P optimizations (`no-op` / not needed on CUDA or ROCm).
 - **`int4_asym_g32` PLE (`qwen4_exp_int4_ple*.py`):** Uses standard Triton kernels (`XPUGraph` and `CUDAGraph` safe).
 
 ---
@@ -175,9 +175,9 @@ sglang-xpu-b70/
 │   ├── main_v8_vs_main_v9_esimd/            # Primary paired main-v8 vs main-v9-esimd TP=1/2/4 raw JSON (v2.0.0)
 │   └── golden_v6_vs_stock_opt0/             # Primary opt-0 vs opt-13 raw JSONs across TP=1/2/4 (v1.0.0)
 └── docs/
-    ├── PATCH_CATALOG.md                     # Detailed patch & main-v9-esimd ESIMD/SYCL engine catalog
+    ├── PATCH_CATALOG.md                     # Detailed patch & main-v10-pt216 / main-v9-esimd ESIMD/SYCL engine catalog
     ├── UPSTREAM_PR_PLAN.md                  # 6-batch upstream PR decomposition
-    └── BENCHMARKS_AND_GUARDRAILS.md         # Summary benchmarks (v2.0.0 + Golden v6 + Qwen4 eval) & B70 guardrails
+    └── BENCHMARKS_AND_GUARDRAILS.md         # Summary benchmarks (v2.1.0 + v2.0.0 + Golden v6 + Qwen4) & B70 guardrails
 ```
 
 ---
@@ -193,7 +193,7 @@ docker build -f docker/Dockerfile.main-20270102-pt216-neo2644 -t sglang-xpu:main
 # 2. Compile all 7 BMG AOT extensions into build/main-v10-pt216/ + verify 68/68 kernels at 0 B GRF spill (CPU-only)
 bash scripts/build_main_v10_pt216.sh
 
-# 3a. Serve on 1x B70 (TP=1, DFlash2 b=8, 49K ctx, 23.4 ms/step Code, 13.87 s 45.6K prefill, 396.9 tok/s C=4)
+# 3a. Serve on 1x B70 (TP=1, DFlash2 b=8, 49K ctx, 23.4 ms/step Code, 13.87 s 46.1K prefill, 396.9 tok/s C=4)
 MODEL=/path/to/Qwen4-35B-A3B-W4A16-G128-INT4PLE-G32-AutoRound \
 TP=1 SPEC=dflash2 DFLASH_BLOCK_SIZE=8 MAX_LEN=49152 MEM_FRAC=0.88 HICACHE=0 MAX_REQS=4 GRAPH_BS="1 2 4" \
 EXTRA_SGLANG_ARGS="--max-mamba-cache-size 20" \

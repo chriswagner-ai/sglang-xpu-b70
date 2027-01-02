@@ -35,10 +35,6 @@ _B70_QSA_XE2_TRITON_CFG = os.environ.get("B70_QSA_XE2_TRITON_CFG", "1") != "0"
 
 
 def _config_table():
-    return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
-
-
-def _config_table():
     if torch.cuda.is_available():
         return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
     if _B70_QSA_XE2_TRITON_CFG and hasattr(torch, "xpu") and torch.xpu.is_available():

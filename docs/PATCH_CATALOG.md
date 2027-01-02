@@ -71,7 +71,8 @@ All `22` Golden Stack v6 patches (`#01..#19`, `+2,997 / -186` LOC) plus the `Qwe
 ## 3. How Native C++/SYCL Extensions Are Compiled
 
 No `.so` binaries are stored in Git.
-- **`main-v9-esimd` (`7` extensions: `moe`, `qsa`, `qsa_mqa`, `gdn`, `fast_topk`, `hc`, `p2p`):** Run `bash scripts/build_main_v9_esimd.sh` (CPU-only Docker compile inside `sglang-xpu:main-k090-neo2644` -> `build/main-v9-esimd/`, with automated fail-closed IGC GRF zero-spill check across all `68/68` kernels).
+- **`main-v10-pt216` (`v2.1.0`, `7` extensions: `moe`, `qsa`, `qsa_mqa`, `gdn`, `fast_topk`, `hc`, `p2p`):** Run `bash scripts/build_main_v10_pt216.sh` (CPU-only Docker compile inside `sglang-xpu:main-20270102-pt216-neo2644` with `icpx 2026.3.1` -> `build/main-v10-pt216/`, with automated fail-closed IGC GRF zero-spill check across all `68/68` kernels).
+- **`main-v9-esimd` (`v2.0.0`, same `7` extensions):** Run `bash scripts/build_main_v9_esimd.sh` (CPU-only Docker compile inside `sglang-xpu:main-k090-neo2644` with `icpx 2026.1.1` -> `build/main-v9-esimd/`, `68/68` kernels `0 B` GRF spill).
 - **Golden Stack v6 (`3` extensions: `p2p`, `gdn`, `hicache`):** Compiled reproducibly by `docker/Dockerfile.golden-v6` or `scripts/build_native_extensions.sh --only all`.
 
 ---

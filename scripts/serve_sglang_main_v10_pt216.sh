@@ -4,10 +4,10 @@
 # PyTorch `2.16.0+xpu` + Triton `3.9.1` + 6 Zero-Spill Xe2 ESIMD/SYCL engines + BAR2 P2P v0.3.8.
 #
 # Purpose:
-#   Mounts non-destructive `:ro` Python overlays (`patches/main-v8/` + `patches/main-v9-esimd/`)
-#   and compiled BMG AOT `.so` extensions (`build/main-v9-esimd/`) cleanly onto the pinned
+#   Mounts non-destructive `:ro` Python overlays (`patches/main-v10-pt216/{main-v8,main-v9-esimd}/`)
+#   and compiled BMG AOT `.so` extensions (`build/main-v10-pt216/`) cleanly onto the pinned
 #   `sglang-xpu:main-20270102-pt216-neo2644` container (`Python 3.12.3`, `torch 2.16.0+xpu`,
-#   `sglang-kernel-xpu 0.9.0`, `NEO 26.44.40734.8`, `IGC 2.43.9`).
+#   `triton-xpu 3.9.1`, `sglang-kernel-xpu 0.9.0`, `oneAPI 2026.2.0`, `NEO 26.44.40734.8`, `IGC 2.43.9`).
 #
 #   All 6 `main-v9-esimd` Xe2 ESIMD/SYCL engines are independently toggleable (default `1`;
 #   setting any toggle to `0` restores the exact `main-v8` overlay for that component):
@@ -25,7 +25,7 @@
 #   4. DRY_RUN=1 TP=4 SPEC=dflash2 bash scripts/serve_sglang_main_v10_pt216.sh
 #
 # Version History:
-#   1.0.0 (2027-01-02): Portable public launcher for `main-v9-esimd` over `main-v8`.
+#   1.0.0 (2027-01-02): Portable public launcher for `main-v10-pt216` (`sglang@c04e2116` + `torch 2.16.0+xpu`).
 
 set -euo pipefail
 
@@ -104,6 +104,12 @@ B70_SGL_GDN_ESIMD="${B70_SGL_GDN_ESIMD:-1}"
 B70_SGL_FAST_TOPK="${B70_SGL_FAST_TOPK:-1}"
 B70_SGL_HC_ESIMD="${B70_SGL_HC_ESIMD:-1}"
 B70_SGL_HC_ESIMD_MAX_M="${B70_SGL_HC_ESIMD_MAX_M:-64}"
+
+# Keep QSA ESIMD toggles consistent when QSA XPU overlays are disabled
+if [[ "${ENABLE_QSA_XPU_OVERLAYS}" != "1" ]]; then
+    B70_SGL_QSA_ESIMD="0"
+    B70_SGL_QSA_MQA_ESIMD="0"
+fi
 
 MAIN_V8_DIR="${MAIN_V8_DIR:-${REPO_ROOT}/patches/main-v10-pt216/main-v8}"
 MAIN_V9_DIR="${MAIN_V9_DIR:-${REPO_ROOT}/patches/main-v10-pt216/main-v9-esimd}"
@@ -597,7 +603,7 @@ echo "  Image     : ${IMAGE}"
 echo "  Model     : ${MODEL_HOST_DIR} (${SERVED_NAME})"
 echo "  Spec      : ${SPEC} (dflash_block=${DFLASH_BLOCK_SIZE}, mtp_steps=${MTP_STEPS})"
 echo "  Topology  : TP=${TP}, ZE_MASK=${ZE_MASK}, CPUSET=${B70_RESOLVED_CPUSET:-unpinned}, PORT=${HOST}:${PORT}"
-echo "  v9 ESIMD  : MOE=${B70_SGL_MOE_ESIMD}(max=${B70_SGL_MOE_MAX_TOKENS}) QSA=${B70_SGL_QSA_ESIMD} MQA=${B70_SGL_QSA_MQA_ESIMD} GDN=${B70_SGL_GDN_ESIMD} TOPK=${B70_SGL_FAST_TOPK} HC=${B70_SGL_HC_ESIMD}(max=${B70_SGL_HC_ESIMD_MAX_M})"
+echo "  ESIMD     : MOE=${B70_SGL_MOE_ESIMD}(max=${B70_SGL_MOE_MAX_TOKENS}) QSA=${B70_SGL_QSA_ESIMD} MQA=${B70_SGL_QSA_MQA_ESIMD} GDN=${B70_SGL_GDN_ESIMD} TOPK=${B70_SGL_FAST_TOPK} HC=${B70_SGL_HC_ESIMD}(max=${B70_SGL_HC_ESIMD_MAX_M})"
 
 if [[ "${DRY_RUN}" == "1" ]]; then
     printf 'CMD:'; printf ' %q' "${DOCKER_CMD[@]}"; echo

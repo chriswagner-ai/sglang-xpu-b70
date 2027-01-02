@@ -5,9 +5,10 @@
 #
 # Purpose:
 #   Compiles all 7 C++/ESIMD/SYCL Python extensions from plain-text source under
-#   `patches/main-v9-esimd/src/` into gitignored `build/main-v9-esimd/` using the
-#   container-native `icpx 2026.1.1` + `Python 3.12.3` + `torch 2.14.0+xpu` toolchain
-#   inside `sglang-xpu:main-k090-neo2644` (zero GPU required, `--network none`).
+#   `patches/main-v9-esimd/src/` into gitignored `build/main-v9-esimd/` (or `build/main-v10-pt216/`
+#   via `scripts/build_main_v10_pt216.sh`) using the container-native `icpx` (`compiler/latest`:
+#   `icpx 2026.1.1` on `torch 2.14.0+xpu`, `icpx 2026.3.1` on `torch 2.16.0+xpu`) toolchain
+#   (zero GPU required, `--network none`).
 #
 #   Extensions built (default `KERNELS="moe qsa qsa_mqa gdn fast_topk hc p2p"`):
 #     1. moe       : b70_sglang_moe_esimd       (10/10 BMG AOT kernels, 128-GRF, 0 B spill)
@@ -32,6 +33,7 @@
 #   IN_CONTAINER=1 bash scripts/build_main_v9_esimd.sh
 #
 # Version History:
+#   1.1.0 (2027-01-02): Resolve `/opt/intel/oneapi/compiler/latest` for both oneAPI 2026.1 (PT 2.14) and 2026.2 (PT 2.16).
 #   1.0.0 (2027-01-02): Unified 7-extension BMG AOT builder + fail-closed IGC GRF spill audit.
 
 set -euo pipefail
