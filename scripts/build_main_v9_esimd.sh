@@ -134,6 +134,7 @@ compile_one_inside() {
             xs_opts="-device ${AOT_DEVICE} -options -cl-intel-enable-auto-large-GRF-mode"
             extra_flags=(-fsycl-max-parallel-link-jobs=2)
             filter_re="B70Sgl"
+            expect_128="1"
             ;;
         gdn)
             src_file="b70_gdn_esimd_sgl.cpp"

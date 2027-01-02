@@ -37,7 +37,7 @@ source "${SCRIPT_DIR}/lib_b70_sglang_env.sh"
 IMAGE="${IMAGE:-sglang-xpu:main-k090-neo2644}"
 MODEL="${MODEL:-int4_int4ple}"           # int4_int4ple | int4_fp8ple | int4_bf16ple | bf16 | <path>
 TP="${TP:-2}"                            # 1 | 2 | 4
-ZE_MASK="${ZE_MASK:-}"                   # default: TP=1->3, TP=2->2,3, TP=4->0,1,2,3
+ZE_MASK="${ZE_MASK:-}"                   # auto: highest TP Intel GPU indices (e.g. 1-GPU->0; 2-GPU->1/0,1; 4-GPU->3/2,3/0,1,2,3)
 PORT="${PORT:-8027}"
 HOST="${HOST:-127.0.0.1}"
 MAX_LEN="${MAX_LEN:-131072}"
@@ -197,19 +197,54 @@ if [[ "${DRY_RUN}" != "1" && "${MOUNT_TARGET_MODEL}" == "1" && ! -d "${MODEL_HOS
 fi
 
 if [[ -z "${ZE_MASK}" ]]; then
-    case "${TP}" in
-        1) ZE_MASK="3" ;;
-        2) ZE_MASK="2,3" ;;
-        4) ZE_MASK="0,1,2,3" ;;
-        *) echo "ERROR: Unsupported TP=${TP} (expected 1, 2, or 4)" >&2; exit 1 ;;
-    esac
+    if [[ "${TP}" != "1" && "${TP}" != "2" && "${TP}" != "4" ]]; then
+        echo "ERROR: Unsupported TP=${TP} (expected 1, 2, or 4)" >&2
+        exit 1
+    fi
+    GPU_COUNT="$(python3 - "${TP}" <<'PY'
+import glob, os, pathlib, sys
+sim = os.environ.get("B70_SIM_GPU_COUNT", "").strip()
+if sim.isdigit():
+    print(int(sim))
+    sys.exit(0)
+bdfs = set()
+for dev_link in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
+    dev = pathlib.Path(dev_link)
+    vfile = dev / "vendor"
+    drm_dir = dev / "drm"
+    try:
+        if not vfile.is_file() or vfile.read_text().strip().lower() != "0x8086":
+            continue
+        if not drm_dir.is_dir() or not any(p.name.startswith("renderD") for p in drm_dir.iterdir()):
+            continue
+        bdfs.add(dev.resolve().name)
+    except OSError:
+        continue
+if bdfs:
+    print(len(bdfs))
+    sys.exit(0)
+renders = glob.glob("/dev/dri/renderD*")
+print(len(renders) if renders else int(sys.argv[1]))
+PY
+)"
+    if (( GPU_COUNT < TP )); then
+        if [[ "${DRY_RUN}" == "1" ]]; then
+            echo "[serve-main-v9-esimd] WARNING: Requested TP=${TP} exceeds detected Intel GPUs (${GPU_COUNT}); using 0..$((TP - 1)) for DRY_RUN." >&2
+            ZE_MASK="$(seq -s, 0 $((TP - 1)))"
+        else
+            echo "ERROR: Requested TP=${TP} but only ${GPU_COUNT} Intel GPU(s) detected (set ZE_MASK explicitly to override)." >&2
+            exit 1
+        fi
+    else
+        ZE_MASK="$(seq -s, $((GPU_COUNT - TP)) $((GPU_COUNT - 1)))"
+    fi
 fi
 
 if [[ "${MEM_FRAC}" == "auto" ]]; then
+    safe_frac="$(b70_resolve_safe_mem_frac "${TP}" "${ZE_MASK}")"
     if [[ "${TP}" -eq 1 ]]; then
-        MEM_FRAC="0.82"
+        MEM_FRAC="$(awk -v a="${safe_frac}" 'BEGIN { printf "%.2f", (a < 0.82 ? a : 0.82) }')"
     else
-        safe_frac="$(b70_resolve_safe_mem_frac "${TP}" "${ZE_MASK}")"
         MEM_FRAC="$(awk -v a="${safe_frac}" 'BEGIN { printf "%.2f", (a < 0.72 ? a : 0.72) }')"
     fi
 fi
@@ -251,7 +286,7 @@ DOCKER_VOLS+=(
     -v "${MAIN_V8_DIR}/fast_file_store_main.py:${SGL_PKG}/srt/mem_cache/storage/fast_file/fast_file_store.py:ro"
 )
 
-if [[ "${B70_SGL_QSA_ESIMD}" == "1" ]]; then
+if [[ "${ENABLE_QSA_XPU_OVERLAYS}" == "1" && "${B70_SGL_QSA_ESIMD}" == "1" ]]; then
     DOCKER_VOLS+=(-v "${MAIN_V9_DIR}/qwen4_exp_int4_ple_v9.py:${SGL_PKG}/srt/models/qwen4_exp.py:ro")
 else
     DOCKER_VOLS+=(-v "${MAIN_V8_DIR}/qwen4_exp_int4_ple_main.py:${SGL_PKG}/srt/models/qwen4_exp.py:ro")
@@ -540,7 +575,10 @@ if [[ "${SPEC}" == "nextn" ]]; then
     )
 elif [[ "${SPEC}" == "dflash2" ]]; then
     DRAFT_ARG="${DRAFT_MODEL}"
-    if [[ ! -d "${DRAFT_MODEL}" ]]; then
+    if [[ -d "${DRAFT_MODEL}" ]]; then
+        DOCKER_VOLS+=(-v "${DRAFT_MODEL}:/models/draft:ro")
+        DRAFT_ARG="/models/draft"
+    else
         SNAP_ROOT="${HOME}/.cache/huggingface/hub/models--${DRAFT_MODEL//\//--}/snapshots"
         if [[ -d "${SNAP_ROOT}" ]]; then
             SNAP_DIR="$(ls -1dt "${SNAP_ROOT}"/* 2>/dev/null | head -n 1 || true)"

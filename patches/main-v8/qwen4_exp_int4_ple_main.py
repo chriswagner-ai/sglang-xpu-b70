@@ -142,7 +142,13 @@ from sglang.srt.utils.aiter import use_aiter
 # --- B70 v8 guard (1/3): optional in-engine thinking-budget guard (track v8).
 _b70_v8g_engine = None
 if os.environ.get("B70_V8G", "0") == "1":
-    from sglang.srt.models import b70_v8g_engine as _b70_v8g_engine
+    try:
+        from sglang.srt.models import b70_v8g_engine as _b70_v8g_engine
+    except ImportError:
+        logger.warning(
+            "B70_V8G=1 requested but optional sglang.srt.models.b70_v8g_engine is unavailable; continuing without thinking-budget guard."
+        )
+        _b70_v8g_engine = None
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()

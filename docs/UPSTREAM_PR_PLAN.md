@@ -1,6 +1,6 @@
 # Upstream PR Decomposition Plan (`sglang` & `sgl-kernel-xpu`)
 
-Rather than submitting a monolithic patch set, these `22` Golden Stack v6 patches and Qwen4 XPU unlocks are structured into **6 focused, independently reviewable upstream PR batches**.
+Rather than submitting a monolithic patch set, these `22` Golden Stack v6 patches and Qwen4 XPU unlocks are structured into **6 focused, independently reviewable upstream PR batches**. *(For the `v2.0.0` Intel Xe2 ESIMD/SYCL megakernel engines targeting `sglang@21648df5` + `sglang-kernel-xpu 0.9.0`, see [`../patches/main-v9-esimd/README.md`](../patches/main-v9-esimd/README.md).)*
 
 ---
 

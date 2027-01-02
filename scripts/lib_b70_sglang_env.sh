@@ -5,8 +5,9 @@
 #   Centralizes Intel Arc Pro B70 (BMG-G31 / Xe2) Level Zero / oneCCL / loopback guardrails,
 #   topology memory/chunk/graph-bucket defaults, Desktop-Card-0 cgroup VRAM admission,
 #   portable physical-core CPU pinning, and self-invalidating persistent Triton + PyTorch Inductor
-#   cache keying (`<image_sha12>_neo-<neo_ver>_igc-<igc_ver>`) for Golden Stack v6 + Qwen4
-#   container images (`docker/Dockerfile.golden-v6`, `docker/Dockerfile.qwen4-v6`).
+#   cache keying (`<image_sha12>_neo-<neo_ver>_igc-<igc_ver>`) for both `main-v9-esimd`
+#   (`scripts/serve_sglang_main_v9_esimd.sh`, `docker/Dockerfile.main-k090-neo2644`) and
+#   Golden Stack v6 + Qwen4 (`docker/Dockerfile.golden-v6`, `docker/Dockerfile.qwen4-v6`).
 #
 # Version History:
 #   1.0.0 (2026-11-30): Initial shared B70 SGLang runtime library with auto-keyed Triton cache.

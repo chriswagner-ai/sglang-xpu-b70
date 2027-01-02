@@ -23,9 +23,10 @@ ARG APACHE_TVM_FFI_VERSION=0.1.11
 
 ENV DEBIAN_FRONTEND=noninteractive \
     VIRTUAL_ENV=/opt/venv \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
     CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS}"
 
-SHELL ["/bin/bash", "-c"]
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # 1. System build tools, OpenSSL headers (native hicache_hash_cpp), protobuf, and Intel oneAPI 2026.1
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -93,14 +94,14 @@ ENV ONEAPI_ROOT=/opt/intel/oneapi \
 
 RUN set -eux; \
     curl -LsSf https://astral.sh/uv/install.sh | sh; \
-    /root/.local/bin/uv venv --python "${PYTHON_VERSION}" --seed "${VIRTUAL_ENV}"; \
+    /root/.local/bin/uv venv --no-managed-python --python "${PYTHON_VERSION}" --seed "${VIRTUAL_ENV}"; \
     /root/.local/bin/uv pip install --no-cache \
         torch==2.14.0+xpu torchvision==0.29.0+xpu torchaudio==2.11.0+xpu triton-xpu \
         --index-url https://download.pytorch.org/whl/xpu; \
     /root/.local/bin/uv pip install --no-cache \
         setuptools wheel ninja cmake scikit-build-core pybind11 \
         msgspec blake3 py-cpuinfo compressed_tensors gguf partial_json_parser einops tabulate \
-        "setuptools-scm>=8.0"
+        "setuptools-scm>=8.0" "setuptools-rust>=1.10"
 
 # 4. Minimal rustup (for SGLang XPU Rust TreeCore #60820)
 RUN set -eux; \
@@ -119,9 +120,13 @@ RUN set -eux; \
     rustup default "${rust_chan}"; \
     rustc --version && cargo --version; \
     cd /sgl-workspace/sglang/python; \
+    sed -i -E \
+        -e '/"sglang-kernel-xpu[^"]*",?/d' \
+        -e '/^sglang-kernel-xpu = /d' \
+        pyproject_xpu.toml; \
     cp pyproject_xpu.toml pyproject.toml; \
     CARGO_TARGET_DIR=/tmp/sglang-cargo-target /root/.local/bin/uv pip install --no-cache \
-        --index-strategy unsafe-best-match -e "." \
+        --no-build-isolation --index-strategy unsafe-best-match -e "." \
         --extra-index-url https://download.pytorch.org/whl/xpu; \
     rm -rf /tmp/sglang-cargo-target; \
     /root/.local/bin/uv pip install --no-cache --no-deps "xgrammar==${XGRAMMAR_VERSION}"; \

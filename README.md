@@ -14,7 +14,7 @@ Layered non-destructively via `:ro` overlays (`patches/main-v8/` + `patches/main
 
 - **Eliminates `650–770+` kernel launches/step** across `Qwen4-35B-A3B-W4A16-G128-INT4PLE-G32` (`40L`: `30` GDN + `10` QSA + `80` HC sites):
   1. **`B70_SGL_MOE_ESIMD=1`** (`b70_sglang_moe_esimd.cpp`, `10/10` `128`-GRF kernels): Zero-repack, zero-SLM K-inner direct ESIMD INT4 `w13_silu` + zero-atomic `w2_reduce` (`-240` launches/step; `B70_SGL_MOE_MAX_TOKENS=auto` CUTLASS DPAS crossover `12/24/48`; up to `530.5 GB/s`).
-  2. **`B70_SGL_QSA_ESIMD=1`** (`b70_sglang_qsa_esimd.cpp`, `14/14` `256`-GRF auto-large-GRF kernels): Collapses `main-v8`'s 5-launch sparse attention chain into `1` ESIMD+`xmx::dpas`+`lsc_load_2d` kernel with fused `round_sigmoid` gate (`-40` launches/step; destroys `main-v8`'s `+9.1 to +11.6 ms` deep-context cliff — up to `25.3x` faster isolated at `64K M=8`).
+  2. **`B70_SGL_QSA_ESIMD=1`** (`b70_sglang_qsa_esimd.cpp`, `14/14` `256`-GRF auto-large-GRF kernels): Collapses `main-v8`'s 5-launch sparse attention chain into `1` ESIMD+`xmx::dpas`+`lsc_load_2d` kernel with fused `round_sigmoid` gate (`-40` launches/step; destroys `main-v8`'s `+3.6 to +9.1 ms/step` deep-context cliff across `TP=4/2/1` — `+3.57 ms` `TP=4` `78.9K`, `+5.35 ms` `TP=2` `80.8K`, `+9.07 ms` `TP=1` `45.6K`, collapsing `TP=1`'s `+9.07 ms` cliff down to `+1.15 ms/step`, up to `25.3x` faster isolated at `64K M=8`).
   3. **`B70_SGL_QSA_MQA_ESIMD=1`** (`b70_sglang_qsa_mqa_esimd.cpp`, `6/6` `128`-GRF kernels): Request-grouped (`rpr=8/4/1`) `xmx::dpas<8,8>` + `lsc_load_2d` QSA indexer scorer (`1` K-read per request, skips `<= 512` & tail `-inf` writes; `13.8x–33.0x` faster at `4K–64K M=8`, `506 GB/s` at `128K`).
   4. **`B70_SGL_GDN_ESIMD=1`** (`b70_gdn_esimd_sgl.cpp`, `14/14` `128`-GRF kernels): Single-kernel zero-spill ESIMD GDN decode/verify + fused SLM `RMSNormGated` + `TP=4 B=1` Split-V4 (`-120..-150` launches/step, `HiCache`/`extra_buffer` strided-pool safe, `505.2 GB/s` at `M=32`).
   5. **`B70_SGL_FAST_TOPK=1`** (`b70_sglang_fast_topk.cpp`, `6/6` `128`-GRF kernels): Zero-spill 2-stage SYCL BF16/FP32 `radix_topk` replacing SGLang's `torch.topk` fallback across all `DFlash2` selector call sites (`3.28x–5.75x` @ `K=16`, `13.04x` @ `K=1`).
@@ -155,7 +155,7 @@ bash scripts/serve_sglang_main_v9_esimd.sh
 DRY_RUN=1 TP=4 SPEC=dflash2 bash scripts/serve_sglang_main_v9_esimd.sh
 ```
 
-*(Every `main-v9-esimd` engine defaults to `1` and can be toggled independently with `B70_SGL_{MOE,QSA,QSA_MQA,GDN,HC}_ESIMD=0|1` and `B70_SGL_FAST_TOPK=0|1`; setting all six to `0` reproduces the exact `main-v8` overlay baseline.)*
+*(Note: `ZE_MASK` auto-detects installed Intel GPUs and defaults to the highest `TP` indices — e.g. `0` on a 1x B70 host, `1` / `0,1` on a 2x B70 host, and `3` / `2,3` / `0,1,2,3` on a 4x B70 host — or pass `ZE_MASK=...` explicitly. Every `main-v9-esimd` engine defaults to `1` and can be toggled independently with `B70_SGL_{MOE,QSA,QSA_MQA,GDN,HC}_ESIMD=0|1` and `B70_SGL_FAST_TOPK=0|1`; setting all six to `0` reproduces the exact `main-v8` overlay baseline.)*
 
 ### Option B: Golden Stack v6 (`sglang@23abe0e4f` — `Qwen3.8` & Historical `opt-13` Baseline)
 

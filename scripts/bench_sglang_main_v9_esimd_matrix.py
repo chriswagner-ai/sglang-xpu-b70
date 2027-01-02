@@ -47,11 +47,18 @@ CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
 
 
 def discover_card_bdfs() -> dict[int, str]:
-    """Discover DRM card index -> PCI BDF dynamically (sorted in PCI ID order)."""
+    """Discover Intel GPU DRM card index -> PCI BDF dynamically (PCI-ID order, render-capable only)."""
     bdfs: list[str] = []
     for dev_link in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
+        dev = Path(dev_link)
+        vfile = dev / "vendor"
+        drm_dir = dev / "drm"
         try:
-            bdf = Path(dev_link).resolve().name
+            if not vfile.is_file() or vfile.read_text().strip().lower() != "0x8086":
+                continue
+            if not drm_dir.is_dir() or not any(p.name.startswith("renderD") for p in drm_dir.iterdir()):
+                continue
+            bdf = dev.resolve().name
         except OSError:
             continue
         if re.match(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$", bdf):
@@ -59,6 +66,22 @@ def discover_card_bdfs() -> dict[int, str]:
                 bdfs.append(bdf)
     bdfs.sort()
     return {idx: bdf for idx, bdf in enumerate(bdfs)}
+
+
+def select_topo_cards(
+    tp: int, card_bdfs: dict[int, str], explicit_cards: list[int] | None = None
+) -> list[int]:
+    """Select highest `tp` Intel GPU indices by default (avoids desktop Card 0 when N > TP)."""
+    if explicit_cards is not None:
+        if len(explicit_cards) != tp:
+            raise ValueError(f"--cards specifies {len(explicit_cards)} GPU(s), but topology requires TP={tp}")
+        return list(explicit_cards)
+    avail = sorted(card_bdfs.keys())
+    if len(avail) < tp:
+        raise RuntimeError(
+            f"Topology requires TP={tp}, but only {len(avail)} Intel render-capable GPU(s) detected: {card_bdfs}"
+        )
+    return avail[-tp:]
 
 
 def find_card_energy_path(bdf: str) -> Path | None:
@@ -380,7 +403,7 @@ ARM_V8_ENV = {
 TOPOS = [
     {
         "name": "tp1_dflash2",
-        "cards": [0],
+        "tp": 1,
         "long_repeats": 560,
         "base_env": {
             "TP": "1",
@@ -397,7 +420,7 @@ TOPOS = [
     },
     {
         "name": "tp1_none",
-        "cards": [0],
+        "tp": 1,
         "long_repeats": 560,
         "base_env": {
             "TP": "1",
@@ -413,7 +436,7 @@ TOPOS = [
     },
     {
         "name": "tp2_dflash2_hicache",
-        "cards": [0, 1],
+        "tp": 2,
         "long_repeats": 960,
         "base_env": {
             "TP": "2",
@@ -428,7 +451,7 @@ TOPOS = [
     },
     {
         "name": "tp4_dflash2",
-        "cards": [0, 1, 2, 3],
+        "tp": 4,
         "long_repeats": 960,
         "base_env": {
             "TP": "4",
@@ -452,17 +475,21 @@ def run_arm(
     raw_fh,
     *,
     card_bdfs: dict[int, str],
+    cards: list[int],
+    out_dir: Path,
     host: str,
     port: int,
     model: str,
     served_model: str,
 ) -> dict:
     cname = f"b70-sgl-mat-{topo['name']}-{arm_name}".replace("_", "-")
-    cards = [c for c in topo["cards"] if c in card_bdfs]
-    bdfs = [card_bdfs[c] for c in cards]
+    bdfs = [card_bdfs[c] for c in cards if c in card_bdfs]
     energy_paths = [find_card_energy_path(b) for b in bdfs]
-    ze_mask = ",".join(str(c) for c in topo["cards"])
+    ze_mask = ",".join(str(c) for c in cards)
     env = {"MODEL": model, "SERVED_NAME": served_model, "ZE_MASK": ze_mask, **topo["base_env"], **extra_env}
+    if env.get("HICACHE") == "1":
+        # Isolate per-arm L3 NVMe HiCache directory so consecutive arms never contaminate each other
+        env["HICACHE_L3_HOST_DIR"] = str((out_dir / f"hicache_l3_{topo['name']}_{arm_name}").resolve())
     base_url = f"http://{host}:{port}"
     label = f"{topo['name']}:{arm_name}"
     print(f"\n================ STARTING {label} (ZE_MASK={ze_mask}) ================", flush=True)
@@ -562,7 +589,7 @@ def run_arm(
                     )
                 )
             ]
-            res["activation_log_lines"] = b70_hits[:40]
+            res["activation_log_lines"] = b70_hits[:80]
         except Exception as e:
             res["activation_log_lines"] = [f"log_err: {e}"]
         return res
@@ -574,6 +601,7 @@ def run_arm(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Paired main-v8 vs main-v9-esimd topology matrix benchmark")
     parser.add_argument("--topos", nargs="*", default=[t["name"] for t in TOPOS], help="Topologies to run")
+    parser.add_argument("--cards", default="", help="Optional comma-separated GPU indices override (e.g. '2,3')")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for JSON/JSONL")
     parser.add_argument("--model", default="int4_int4ple", help="MODEL passed to serve_sglang_main_v9_esimd.sh")
     parser.add_argument("--served-model", default=DEFAULT_SERVED_MODEL, help="Served model name")
@@ -582,6 +610,7 @@ def main() -> None:
     args = parser.parse_args()
 
     card_bdfs = discover_card_bdfs()
+    explicit_cards = [int(x.strip()) for x in args.cards.split(",") if x.strip()] if args.cards.strip() else None
     args.out_dir.mkdir(parents=True, exist_ok=True)
     out_json = args.out_dir / "main_v8_vs_main_v9_esimd_matrix.json"
     out_raw = args.out_dir / "main_v8_vs_main_v9_esimd_raw_outputs.jsonl"
@@ -590,15 +619,18 @@ def main() -> None:
     all_res = {}
     with out_raw.open("w", encoding="utf-8") as raw_fh:
         for topo in selected:
+            cards = select_topo_cards(topo["tp"], card_bdfs, explicit_cards)
             nonce = f"sgl-{topo['name']}-{uuid.uuid4().hex[:10]}"
             r_v9 = run_arm(
                 topo, "main_v9_esimd", ARM_V9_ENV, nonce, raw_fh,
-                card_bdfs=card_bdfs, host=args.host, port=args.port,
+                card_bdfs=card_bdfs, cards=cards, out_dir=args.out_dir,
+                host=args.host, port=args.port,
                 model=args.model, served_model=args.served_model,
             )
             r_v8 = run_arm(
                 topo, "main_v8", ARM_V8_ENV, nonce, raw_fh,
-                card_bdfs=card_bdfs, host=args.host, port=args.port,
+                card_bdfs=card_bdfs, cards=cards, out_dir=args.out_dir,
+                host=args.host, port=args.port,
                 model=args.model, served_model=args.served_model,
             )
             all_res[topo["name"]] = {"main_v8": r_v8, "main_v9_esimd": r_v9}

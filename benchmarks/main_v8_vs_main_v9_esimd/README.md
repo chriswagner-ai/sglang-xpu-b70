@@ -30,8 +30,8 @@ Complete raw measurement JSON ([`main_v8_vs_main_v9_esimd_matrix.json`](main_v8_
 | **`tp1_none`** (`1x B70`, `49K` max, `44.4K` deep) | **`main_v9_esimd`** | `35.8 s` | `{3: 29.63}` | `267,200` | **`0 KiB`** | **`5/5` on `PID14`** (`MOE max=12`, `QSA 5->1`, `MQA rpr=1`, `GDN decode`, `HC mix_dpas/m1/split_silu`; `FAST_TOPK` n/a on `SPEC=none`) |
 | **`tp2_dflash2_hicache`** (`2x B70`, `131K`, `80.8K` deep) | `main_v8` | `127.4 s` | `{2: 25.47, 3: 24.75}` | `633,536` | `0 KiB` | Baseline `main-v8` (`HiCache=1` L1+L2+L3) |
 | **`tp2_dflash2_hicache`** (`2x B70`, `131K`, `80.8K` deep) | **`main_v9_esimd`** | **`78.5 s`** | `{2: 25.48, 3: 24.69}` | `633,536` | **`0 KiB`** | **`6/6` on `TP0` & `TP1`** (`MOE max=24`, `QSA 5->1`, `MQA rpr=8`, `GDN verify/1k_zs`, `FAST_TOPK (21, 124160)`, `HC 3 modes`) |
-| **`tp4_dflash2`** (`4x B70`, `131K`, `78.9K` deep) | `main_v8` | `46.2 s` | `{0: 25.95, 1..3: 22.95}` | `858,112` | `0 KiB` | Baseline `main-v8` |
-| **`tp4_dflash2`** (`4x B70`, `131K`, `78.9K` deep) | **`main_v9_esimd`** | `54.1 s` | `{0: 25.88, 1..3: 22.87}` | **`858,432`** | **`0 KiB`** | **`6/6` on `TP0..TP3`** (`MOE max=48`, `QSA 5->1`, `MQA rpr=8`, `GDN verify/1k_zs`, `FAST_TOPK (56, 62080)`, `HC mix_dpas/m1`) |
+| **`tp4_dflash2`** (`4x B70`, `131K`, `78.9K` deep) | `main_v8` | `46.2 s` | `{0: 25.95, 1: 22.95, 2: 22.95, 3: 22.93}` | `858,112` | `0 KiB` | Baseline `main-v8` |
+| **`tp4_dflash2`** (`4x B70`, `131K`, `78.9K` deep) | **`main_v9_esimd`** | `54.1 s` | `{0: 25.88, 1: 22.89, 2: 22.87, 3: 22.85}` | **`858,432`** | **`0 KiB`** | **`6/6` on `TP0..TP3`** (`MOE max=48`, `QSA 5->1`, `MQA rpr=8`, `GDN verify/1k_zs`, `FAST_TOPK (56, 62080)`, `HC mix_dpas/m1`) |
 
 *(Note: On `dflash2` arms, SGLang logs `"flashinfer is unavailable; the DFlash2 selector falls back to torch.topk..."` unconditionally during model init before `radix_topk` is first invoked; during graph capture, `[B70_SGL_FAST_TOPK] active` fires on every rank, confirming `b70_sglang_fast_topk` intercepts `radix_topk`.)*
 
@@ -51,7 +51,7 @@ Every cell below is computed directly from [`main_v8_vs_main_v9_esimd_matrix.jso
 | `long_cold` (`45,550` tok) | `41.215` | **`23.928`** | `-17.287` | **`-41.94%`** | **`+72.25%`** (`1.722x`) | `57.70 ->` **`104.50`** (**`+81.11%`**) | `174.8 -> 173.9 W` | **`5/5` needles**, `TTFT: 16.321 -> 16.696 s` |
 | `long_warm` (`45,573` tok) | `41.275` | **`23.757`** | `-17.518` | **`-42.44%`** | **`+73.74%`** (`1.737x`) | `59.98 ->` **`97.58`** (**`+62.68%`**) | `2.984 ->` **`2.250`** (`-24.6%`) | `TTFT: 135.2 -> 121.3 ms` (`-10.3%`) |
 | `gen_long_warm`* (`45,553` tok) | `259.030`* | **`236.886`** | `-22.144` | `-8.55%` | `+9.35%` (`1.093x`) | `9.69 ->` **`10.38`** (`+7.12%`) | `27.108 -> 26.167` (`-3.5%`) | `cached=0`, `e2e: 12.693 -> 11.844 s`, `5/5` needles |
-| `c4_code` (`C=4`, `1024` out) | `n/a` | `n/a` | `n/a` | `-40.20%` wall | `+67.24%` rate | `216.4 ->` **`361.9`** (**`+67.24%`**) | `0.865 ->` **`0.551`** (**`-36.3%`**) | `wall: 4.732 -> 2.830 s`, `0` CJK |
+| `c4_code` (`C=4`, `1024` out) | `n/a` | `n/a` | `n/a` | `-40.20%` wall | `+67.23%` rate | `216.4 ->` **`361.9`** (**`+67.24%`**) | `0.865 ->` **`0.551`** (**`-36.3%`**) | `wall: 4.732 -> 2.830 s`, `0` CJK |
 
 ### 3.2 `tp1_none` (`1x B70`, `SPEC=none` Deterministic `M=1`, `44.4K` Deep Context)
 
@@ -63,7 +63,7 @@ Every cell below is computed directly from [`main_v8_vs_main_v9_esimd_matrix.jso
 | `long_cold` (`44,428` tok) | `18.910` | **`13.225`** | `-5.685` | **`-30.06%`** | **`+42.99%`** (`1.430x`) | `53.20 ->` **`75.60`** (`+42.11%`) | `173.2 -> 175.5 W` | **`5/5` needles**, `TTFT: 16.137 -> 16.159 s` |
 | `long_warm` (`44,451` tok) | `18.791` | **`13.279`** | `-5.512` | **`-29.33%`** | **`+41.51%`** (`1.415x`) | `53.22 ->` **`75.63`** (`+42.12%`) | `3.196 ->` **`2.488`** (`-22.2%`) | `TTFT: 84.4 -> 72.4 ms` (`-14.2%`) |
 | `gen_long_warm`* (`44,431` tok) | `69.325`* | `96.480`* | `n/a`* | `n/a`* | `n/a`* | `e2e: 14.281 ->` **`12.060 s`** (`-15.6%`)* | `n/a`* | `cached=0` (`comp: 206 vs 125` EOS; `5/5` needles; §5.3) |
-| `c4_code` (`C=4`, `1024` out) | `n/a` | `n/a` | `n/a` | `-27.81%` wall | `+38.55%` rate | `169.4 ->` **`234.7`** (**`+38.55%`**) | `1.049 ->` **`0.861`** (`-17.9%`) | `wall: 6.044 -> 4.363 s`, `0` CJK |
+| `c4_code` (`C=4`, `1024` out) | `n/a` | `n/a` | `n/a` | `-27.81%` wall | `+38.52%` rate | `169.4 ->` **`234.7`** (**`+38.55%`**) | `1.049 ->` **`0.861`** (`-17.9%`) | `wall: 6.044 -> 4.363 s`, `0` CJK |
 
 ### 3.3 `tp2_dflash2_hicache` (`2x B70`, `HICACHE=1` 3-Tier L3 NVMe, `SPEC=dflash2`, `80.8K` Deep Context)
 
@@ -100,7 +100,7 @@ Every cell below is computed directly from [`main_v8_vs_main_v9_esimd_matrix.jso
   - `tp2_dflash2_hicache` deep (`80.8K`, `M=8`): `-11.21 ms` (`@ 64K`) -> **`-11.38 to -11.65 ms` live**.
   - `tp4_dflash2` deep (`78.9K`, `M=8`): `-8.41 ms` (`@ 64K`) -> **`-8.52 to -8.65 ms` live**.
 - **`80/80` Raw-String & Semantic Verification (`4` topologies x `2` arms x `10` completions):**
-  - All `80/80` persisted raw text outputs were verified programmatically and by direct inspection: **`0`** `\ufffd` replacement chars, **`0`** null bytes, **`0`** CJK characters or unexpected cross-script bleeds, **`0`** repetition loops, clean JSON/Python syntax across all `short_json`, `gen_short_code`, and `32/32` `c4_code` outputs, and **`5/5` exact verbatim passkeys** across all `16/16` deep retrieval tests (`8/8` `long_cold` + `8/8` `gen_long_warm`), including `100%` bit-exact full-completion matches on `tp2_dflash2_hicache | long_cold` (`80,833` prompt tokens) and `tp4_dflash2 | short_json` (`537/537` chars).
+  - All `80/80` raw completions were audited offline from the benchmark harness's `.jsonl` sidecar (`main_v8_vs_main_v9_esimd_raw_outputs.jsonl`, omitted from Git to keep the repository lean) both programmatically and by direct inspection: **`0`** `\ufffd` replacement chars, **`0`** null bytes, **`0`** CJK characters or unexpected cross-script bleeds, **`0`** repetition loops, clean JSON/Python syntax up to the `max_tokens` truncation boundary across all `short_json`, `gen_short_code`, and `32/32` `c4_code` outputs, and **`5/5` exact verbatim passkeys** across all `16/16` deep retrieval tests (`8/8` `long_cold` + `8/8` `gen_long_warm`), including `100%` bit-exact full-completion matches on `tp2_dflash2_hicache | long_cold` (`80,833` prompt tokens) and `tp4_dflash2 | short_json` (`537/537` chars).
 
 ---
 

@@ -1,6 +1,6 @@
 # Primary Per-Run Benchmark Artifacts: Zero-Patch Stock (`opt-0`) vs. Golden Stack v6 (`opt-13`)
 
-Complete, unmixed per-topology raw measurement JSONs backing Section 1 of [`../../docs/BENCHMARKS_AND_GUARDRAILS.md`](../../docs/BENCHMARKS_AND_GUARDRAILS.md) on `4x Intel Arc Pro B70` (`32 GiB` GDDR6 per card, PCIe 5.0 x16, `0 B` VRAM TTM spill).
+Complete, unmixed per-topology raw measurement JSONs backing Section 2 of [`../../docs/BENCHMARKS_AND_GUARDRAILS.md`](../../docs/BENCHMARKS_AND_GUARDRAILS.md) on `4x Intel Arc Pro B70` (`32 GiB` GDDR6 per card, PCIe 5.0 x16, `0 B` VRAM TTM spill).
 
 Both stacks ran the identical target model (`SergiioB/Qwen3.8-27B-GPTQ-Int4-sym-G128-MTP-BF16`) **with `DFlash2` active** (`speculative_algorithm="DFLASH"`, `incoai/Qwen3.8-27B-DFlash2`, `speculative_dflash_block_size=8`), verified directly inside each file's `server_args_verified_from_boot_log` block.
 
