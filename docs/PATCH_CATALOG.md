@@ -1,10 +1,32 @@
-# Golden Stack v6 & Qwen4 XPU Patch Catalog
+# SGLang-XPU Patch & Intel Xe2 ESIMD Engine Catalog
 
-All `22` Golden Stack v6 patches (`#01..#19`, `+2,997 / -186` LOC) plus the `Qwen4-35B-A3B` XPU unlock suite (`patch_sglang_qwen4_xpu.py` + `qwen4_exp_int4_ple.py`) have zero file overlap and apply cleanly onto the pinned `sglang@23abe0e4f` and `sgl-kernel-xpu@65f1e78d` trees.
+This repository maintains two complete, non-overlapping source-only stacks for Intel Arc Pro B70 (`BMG-G31` / Xe2):
+1. **`main-v9-esimd` over `main-v8` (`v2.0.0`, Recommended):** `6` zero-spill Xe2 ESIMD/SYCL C++ engines (`68/68` BMG AOT kernels, `0 B` GRF spill) + BAR2 P2P `v0.3.8` + `10` `:ro` v9 overlays layered over `31` `:ro` `main-v8` overlays on pinned `sglang@21648df5` + `sglang-kernel-xpu 0.9.0` (`docker/Dockerfile.main-k090-neo2644`).
+2. **Golden Stack v6 (`v1.0.0`, Preserved):** `22` normalized patches (`#01..#19`, `+2,997 / -186` LOC) plus the `Qwen4-35B-A3B` XPU unlock suite (`patch_sglang_qwen4_xpu.py` + `qwen4_exp_int4_ple.py`) on pinned `sglang@23abe0e4f` + `sgl-kernel-xpu@65f1e78d` (`docker/Dockerfile.golden-v6` & `docker/Dockerfile.qwen4-v6`).
 
 ---
 
-## 1. Golden Stack v6 (`patches/sglang/` & `patches/sgl-kernel-xpu/`)
+## 1. `main-v9-esimd` Six Zero-Spill Xe2 ESIMD/SYCL Engines (`patches/main-v9-esimd/` & `patches/main-v8/`)
+
+All `6` ESIMD/SYCL engines plus BAR2 P2P `v0.3.8` are built from plain-text source under `patches/main-v9-esimd/src/` via `scripts/build_main_v9_esimd.sh` (CPU-only Docker compile inside `sglang-xpu:main-k090-neo2644` with container-native `icpx 2026.1.1` and fail-closed `IGC_ShaderDumpEnable=1` GRF spill verification):
+
+| Track & Toggle | C++ Source & `:ro` Overlays | BMG AOT Kernels (`0 B` GRF Spill) | Launch Cut / Step | Mechanism & Verified Cold-L2 `XPUGraph` Win |
+| :--- | :--- | :---: | :---: | :--- |
+| **S1. `B70_SGL_MOE_ESIMD=1`**<br>(`MAX_TOKENS=auto`) | `src/b70_sglang_moe_esimd.cpp`<br>`moe_wna16_v9.py` | `10/10`<br>(`128` GRF) | `-240` | Zero-repack, zero-SLM, zero-barrier K-inner direct-index ESIMD INT4 `w13_silu` + zero-atomic `w2_reduce` (`auto` crossover `12/24/48` hands large batches to CUTLASS XMX DPAS). `M=1`: **`-2.182 / -2.450 / -2.480 ms`** (`2.77x–5.20x`); `M=8`: **`-1.278 / -1.494 / -1.975 ms`** (`530.5 GB/s`). |
+| **S2. `B70_SGL_QSA_ESIMD=1`**<br>(`MAX_ROWS=64`) | `src/b70_sglang_qsa_esimd.cpp`<br>`qwen_sparse_attn_backend_v9.py`, `qsa_indexer_v9.py`, `qwen4_exp_int4_ple_v9.py` | `14/14`<br>(`256` GRF, auto-large-GRF) | `-40` | Collapses `main-v8`'s 5-launch sparse attention chain into `1` zero-workspace ESIMD+`xmx::dpas`+`lsc_load_2d` kernel with fused `round_sigmoid` gate (`> 2 GiB int64_t` safe, single-sigmoid verified). `64K M=8`: **`-13.911 / -7.095 / -3.827 ms`** (`12.5x–25.3x`); `64K M=1`: **`-2.357 / -1.477 / -1.165 ms`**. |
+| **S4A. `B70_SGL_QSA_MQA_ESIMD=1`** | `src/b70_sglang_qsa_mqa_esimd.cpp`<br>`qsa_mqa_v9.py` | `6/6`<br>(`128` GRF) | `0` (`-90%` DRAM) | Request-grouped (`rpr=8/4/1`) `xmx::dpas<8,8>` + `lsc_load_2d` QSA indexer scorer (`1` K-read per request, skips `<= 512` & tail `-inf` writes). Replicated all TPs (`128K` window): `4K–64K M=8` **`-1.251 to -1.459 ms`** (`13.8x–33.0x`); `128K M=8` **`-1.879 ms`** (`506 GB/s`). |
+| **S3. `B70_SGL_GDN_ESIMD=1`** | `src/b70_gdn_esimd_sgl.cpp`<br>`gdn_esimd_sgl_op.py`, `qwen3_5_v9.py` | `14/14`<br>(`128` GRF) | `-120..-150` | Single-kernel zero-spill ESIMD GDN decode/verify + fused SLM `RMSNormGated` + `TP=4 B=1` `2k_sv4` Split-V4 (`HiCache` / `extra_buffer` strided pool & `> 2 GiB` safe). `verify M=8`: **`-0.202 / -0.185 / -0.267 ms`**; `decode M=1`: **`-0.256 / -0.218 / -0.201 ms`** (`505.2 GB/s` @ `M=32`). |
+| **S5A. `B70_SGL_FAST_TOPK=1`** | `src/b70_sglang_fast_topk.cpp`<br>`topk_v9.py` | `6/6`<br>(`128` GRF) | `-20+` | Zero-spill 2-stage SYCL BF16/FP32 `radix_topk` replacing SGLang's `torch.topk` fallback across all `DFlash2` selector call sites. `V=248K/124K/62K M=8 K=16`: **`4.73x / 5.06x / 3.28x`** BF16 & **`5.75x / 5.55x / 4.05x`** FP32 (`K=1`: `13.04x`). |
+| **S5C. `B70_SGL_HC_ESIMD=1`**<br>(`MAX_M=64`) | `src/b70_sglang_hc_esimd.cpp`<br>`hc_esimd_sgl_op.py`, `hyperconnection_v9.py` | `18/18`<br>(`128` GRF) | `-240..-320` | All-ESIMD `GatedResidual.mix` across all `80` replicated sites (`M=1` 256B streaming GEMV; `M=2..64` `lsc_load_2d(Transposed=true)` + `xmx::dpas` + fused SIMD16 `gate_mix`; `M > 64` `split_silu`; `0 B` weight repack). Replicated all TPs: `M=1` **`-0.796 ms`**, `M=8` **`-0.731 ms`**, `M=64` **`-1.549 ms`** (`1.57x`). |
+| **BAR2 P2P `v0.3.8`**<br>(`ENABLE_P2P_OVERLAYS=1`) | `src/sgl_xpu_p2p_ar_v3.cpp`<br>`../main-v8/p2p_allreduce_main.py` + 4 hooks | SYCL P2P | Fused AR+Norm | 1-hop `TP=2` (chunked up to `32 MiB`, `B70_P2P_CHUNKED_TP2=1`) & 2-stage Hypercube Butterfly `TP=4` (`512 KiB` byte gate) + fused `ResidualAdd + RMSNorm/GemmaRMSNorm` + `oneCCL` static staging. |
+
+See [`../patches/main-v8/README.md`](../patches/main-v8/README.md) for the `31` base overlays (`fast_file` L3 NVMe HiCache, Qwen4 `int4_asym_g32` PLE, Triton XPU ops, QSA Xe2 fallback, GDN FP32 scheduler, and NEXTN/DFlash2 hooks) and [`../patches/main-v9-esimd/README.md`](../patches/main-v9-esimd/README.md) for detailed build & rollback flags.
+
+---
+
+## 2. Golden Stack v6 (`patches/sglang/` & `patches/sgl-kernel-xpu/`, Preserved)
+
+All `22` Golden Stack v6 patches (`#01..#19`, `+2,997 / -186` LOC) plus the `Qwen4-35B-A3B` XPU unlock suite (`patch_sglang_qwen4_xpu.py` + `qwen4_exp_int4_ple.py`) have zero file overlap and apply cleanly onto the pinned `sglang@23abe0e4f` and `sgl-kernel-xpu@65f1e78d` trees.
 
 ### Tier 1 — Focused Platform Gates & Bugfixes (`11` Patches)
 
@@ -45,20 +67,15 @@ All `22` Golden Stack v6 patches (`#01..#19`, `+2,997 / -186` LOC) plus the `Qwe
 
 ---
 
-## 2. How the 3 Native C++/SYCL Extensions Are Compiled
+## 3. How Native C++/SYCL Extensions Are Compiled
 
-No `.so` binaries are stored in Git. All native extensions are compiled reproducibly by `docker/Dockerfile.golden-v6` or `scripts/build_native_extensions.sh`:
-
-1. **`sgl_xpu_p2p_ar` (`csrc/xpu/sgl_xpu_p2p_ar_v3.cpp`, Patch `#09`):**
-   Compiled standalone with Intel oneAPI DPC++ (`icpx -O3 -std=c++20 -fsycl -shared -fPIC`) against PyTorch XPU, pybind11, Level Zero (`-lze_loader`), and SYCL (`-lsycl`) directly into `site-packages/sgl_xpu_p2p_ar<EXT_SUFFIX>`. If not compiled, `sgl_kernel.p2p_allreduce` falls back cleanly to `oneCCL`.
-2. **`libsgl-ops-sycl-gdn_attention.so` (`src/sycl/gdn_attn/gated_delta_rule.hpp`, Patch `#15`):**
-   Patch `#15` modifies the SYCL header template **before** building `sgl-kernel-xpu` with `DPCPP_SYCL_TARGET=bmg` in `Dockerfile.golden-v6`. On an existing checkout, `scripts/build_native_extensions.sh --only gdn` runs an incremental `cmake --build ... --target sgl-ops-sycl-gdn_attention` and installs + strips the rebuilt `.so` directly into `site-packages/sgl_kernel/_xe20/libsgl-ops-sycl-gdn_attention.so`.
-3. **`hicache_hash_cpp` (`patches/native/hicache_hash_binding_shim.cpp`, Patch `#16`):**
-   `docker/Dockerfile.golden-v6` (`ENABLE_HICACHE_SHIM=1` by default) and `scripts/build_native_extensions.sh --only hicache` compile `hicache_hash_cpp<EXT_SUFFIX>` with `g++ -O3 -std=c++17 -shared -fPIC` directly against `libcrypto.so.3` so `HICACHE=1` starts with zero runtime JIT compilation (even inside slim containers lacking `libssl-dev`).
+No `.so` binaries are stored in Git.
+- **`main-v9-esimd` (`7` extensions: `moe`, `qsa`, `qsa_mqa`, `gdn`, `fast_topk`, `hc`, `p2p`):** Run `bash scripts/build_main_v9_esimd.sh` (CPU-only Docker compile inside `sglang-xpu:main-k090-neo2644` -> `build/main-v9-esimd/`, with automated fail-closed IGC GRF zero-spill check across all `68/68` kernels).
+- **Golden Stack v6 (`3` extensions: `p2p`, `gdn`, `hicache`):** Compiled reproducibly by `docker/Dockerfile.golden-v6` or `scripts/build_native_extensions.sh --only all`.
 
 ---
 
-## 3. Qwen4-35B-A3B XPU Fixes & `int4_asym_g32` (`patches/qwen4/`)
+## 4. Golden Stack v6 Qwen4-35B-A3B XPU Fixes & `int4_asym_g32` (`patches/qwen4/`)
 
 - **`patch_sglang_qwen4_xpu.py`:** Applies PR `#55220` (`Qwen4MoeConfig`, `Qwen4Config`, `kv_fp4_quant`), PR `#45142` (`set_dflash_layers_to_capture` using `hc_contract`), AutoRound-VL prefix normalization (`model.layers.*` -> `model.language_model.layers.*`), `Qwen4Tokenizer` Vision `content_format="openai"`, QSA pending-ring widening (`stride=16`), pure-Triton graph-safe QSA MQA decode (`36-40x` speedup, `-8.9 ms/step @ 131K`) and prefill (`0` OOM at `64K/131K`), chunked `<=4 GiB` USM pinned host PLE offload, and native Xe20 SYCL DPAS INT4 W4A16 MoE (`moe_grouped_mm_nt_xe20_w4a16` with load-time `bitwise_xor_(0x88)`).
 - **`qwen4_exp_int4_ple.py`:** Self-contained `sglang/srt/models/qwen4_exp.py` drop-in adding fused Triton `int4_asym_g32` (`80 B/row` = `64 B` split-half nibbles + `4x FP16` scales + `4x FP16` mins) on-the-fly dequantize-and-gather for both GPU-VRAM PLE and chunked pinned Host-RAM PLE.

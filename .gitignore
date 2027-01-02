@@ -27,5 +27,6 @@ __pycache__/
 .env
 .privacy-denylist
 build/
+overlays/
 dist/
 *.egg-info/

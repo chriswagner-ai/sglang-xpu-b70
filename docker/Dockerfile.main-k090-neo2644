@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: Apache-2.0
+# Dockerfile.main-k090-neo2644 — Reproducible SGLang `main` (`21648df5`) +
+# `sglang-kernel-xpu==0.9.0` + Intel NEO `26.44.40734.8` / IGC `v2.43.9` /
+# Level Zero `1.34.0` base image for the `main-v8` / `main-v9-esimd` Xe2 overlay stack.
+#
+# Build (from repository root):
+#   docker build -f docker/Dockerfile.main-k090-neo2644 -t sglang-xpu:main-k090-neo2644 .
+
+FROM ubuntu:24.04
+
+ARG PYTHON_VERSION=3.12
+ARG CARGO_BUILD_JOBS=8
+ARG DEEP_LEARNING_ESSENTIALS_VERSION=2026.1.3-10
+ARG IGC_VERSION=2.43.9+23453
+ARG COMPUTE_RUNTIME_VERSION=26.44.40734.8
+ARG GMM_VERSION=22.10.2
+ARG LEVEL_ZERO_VERSION=1.34.0
+ARG SGLANG_REPO=https://github.com/sgl-project/sglang.git
+ARG SGLANG_COMMIT=21648df5a9561fe088d68bcde2e5eafcd05fc198
+ARG SGLANG_KERNEL_XPU_VERSION=0.9.0
+ARG XGRAMMAR_VERSION=0.1.33
+ARG APACHE_TVM_FFI_VERSION=0.1.11
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    VIRTUAL_ENV=/opt/venv \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS}"
+
+SHELL ["/bin/bash", "-c"]
+
+# 1. System build tools, OpenSSL headers (native hicache_hash_cpp), protobuf, and Intel oneAPI 2026.1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl gpg-agent software-properties-common ca-certificates \
+        build-essential pkg-config gnupg libarchive13 libssl-dev \
+        protobuf-compiler wget net-tools git file cmake \
+        python3-dev ninja-build \
+    && curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+        | gpg --dearmor -o /usr/share/keyrings/intel-oneapi-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/intel-oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+        > /etc/apt/sources.list.d/oneAPI.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        "intel-deep-learning-essentials=${DEEP_LEARNING_ESSENTIALS_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. SHA-256-pinned Intel Compute Runtime (NEO 26.44.40734.8), IGC 2.43.9, gmmlib 22.10.2, Level Zero 1.34.0
+RUN set -eux; \
+    add-apt-repository -y ppa:kobuk-team/intel-graphics; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends clinfo intel-metrics-discovery intel-gsc; \
+    mkdir -p /tmp/intel-debs && cd /tmp/intel-debs; \
+    igc_url="https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION%%+*}"; \
+    cr_url="https://github.com/intel/compute-runtime/releases/download/${COMPUTE_RUNTIME_VERSION}"; \
+    l0_url="https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}"; \
+    wget -q "${igc_url}/intel-igc-core-2_${IGC_VERSION/+/%2B}_amd64.deb" -O "intel-igc-core-2_${IGC_VERSION}_amd64.deb"; \
+    wget -q "${igc_url}/intel-igc-opencl-2_${IGC_VERSION/+/%2B}_amd64.deb" -O "intel-igc-opencl-2_${IGC_VERSION}_amd64.deb"; \
+    wget -q "${cr_url}/libigdgmm12_${GMM_VERSION}_amd64.deb"; \
+    wget -q "${cr_url}/intel-ocloc_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb"; \
+    wget -q "${cr_url}/intel-opencl-icd_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb"; \
+    wget -q "${cr_url}/libze-intel-gpu1_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb"; \
+    wget -q "${l0_url}/libze1_${LEVEL_ZERO_VERSION}%2Bu24.04_amd64.deb" -O "libze1_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb"; \
+    wget -q "${l0_url}/libze-dev_${LEVEL_ZERO_VERSION}%2Bu24.04_amd64.deb" -O "libze-dev_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb"; \
+    printf '%s\n' \
+        "552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f  intel-igc-core-2_${IGC_VERSION}_amd64.deb" \
+        "aec09bf2e1f30f6bfb79597a42b3f7d89935c5835c5cfbf863f28ceff48fc88d6  intel-igc-opencl-2_${IGC_VERSION}_amd64.deb" \
+        "053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  libigdgmm12_${GMM_VERSION}_amd64.deb" \
+        "fc73b67627c85682c2f9c47266f30fe20922801a65e62f863923af07fd67617e  intel-ocloc_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" \
+        "9d54a23957cb695a9602d389e70d124b3734331a732e7e20074bb6894e221d22  intel-opencl-icd_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" \
+        "9e0a335ffeee6d38974b275d074ef2a95c48ddddbd507af810418857278e8142  libze-intel-gpu1_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" \
+        "45210e4549cd965ad7b9f160eefe53cbcdba01af341bea7ac7ba0aedeeb613ba  libze1_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+        "2813bb3b06d0d8c0f3c771051defabdd74da2e454661cd654ebabcfb5ab21c01  libze-dev_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+        | sha256sum -c -; \
+    apt-get install -y --allow-downgrades ./*.deb; \
+    apt-mark hold libze-intel-gpu1 intel-opencl-icd intel-ocloc libigdgmm12 \
+        intel-igc-core-2 intel-igc-opencl-2 libze1 libze-dev; \
+    dpkg --audit; \
+    cd / && rm -rf /tmp/intel-debs /var/lib/apt/lists/*
+
+# 3. Intel oneAPI 2026.1 environment + Python 3.12 uv venv + PyTorch 2.14.0+xpu + Triton XPU
+ENV ONEAPI_ROOT=/opt/intel/oneapi \
+    CMPLR_ROOT=/opt/intel/oneapi/compiler/2026.1 \
+    CCL_ROOT=/opt/intel/oneapi/ccl/2022.1 \
+    MKLROOT=/opt/intel/oneapi/mkl/2026.1 \
+    I_MPI_ROOT=/opt/intel/oneapi/mpi/2021.18 \
+    DPL_ROOT=/opt/intel/oneapi/dpl/2022.13 \
+    UMF_ROOT=/opt/intel/oneapi/umf/1.1 \
+    TCM_ROOT=/opt/intel/oneapi/tcm/1.5 \
+    CCL_CONFIGURATION=cpu_gpu_dpcpp \
+    CCL_CONFIGURATION_PATH="" \
+    FI_PROVIDER_PATH=/opt/intel/oneapi/mpi/2021.18/opt/mpi/libfabric/lib/prov:/usr/lib/x86_64-linux-gnu/libfabric \
+    OCL_ICD_FILENAMES=/opt/intel/oneapi/compiler/2026.1/lib/libintelocl.so \
+    PATH="/opt/venv/bin:/root/.local/bin:/root/.cargo/bin:/opt/intel/oneapi/mpi/2021.18/bin:/opt/intel/oneapi/mkl/2026.1/bin:/opt/intel/oneapi/compiler/2026.1/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    LD_LIBRARY_PATH="/opt/intel/oneapi/tcm/1.5/lib:/opt/intel/oneapi/umf/1.1/lib:/opt/intel/oneapi/tbb/2023.1/lib/intel64/gcc4.8:/opt/intel/oneapi/pti/1.1/lib:/opt/intel/oneapi/mpi/2021.18/opt/mpi/libfabric/lib:/opt/intel/oneapi/mpi/2021.18/lib:/opt/intel/oneapi/mkl/2026.1/lib:/opt/intel/oneapi/compiler/2026.1/opt/compiler/lib:/opt/intel/oneapi/compiler/2026.1/lib:/opt/intel/oneapi/ccl/2022.1/lib"
+
+RUN set -eux; \
+    curl -LsSf https://astral.sh/uv/install.sh | sh; \
+    /root/.local/bin/uv venv --python "${PYTHON_VERSION}" --seed "${VIRTUAL_ENV}"; \
+    /root/.local/bin/uv pip install --no-cache \
+        torch==2.14.0+xpu torchvision==0.29.0+xpu torchaudio==2.11.0+xpu triton-xpu \
+        --index-url https://download.pytorch.org/whl/xpu; \
+    /root/.local/bin/uv pip install --no-cache \
+        setuptools wheel ninja cmake scikit-build-core pybind11 \
+        msgspec blake3 py-cpuinfo compressed_tensors gguf partial_json_parser einops tabulate \
+        "setuptools-scm>=8.0"
+
+# 4. Minimal rustup (for SGLang XPU Rust TreeCore #60820)
+RUN set -eux; \
+    curl --proto '=https' --retry 3 --retry-delay 2 --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+
+# 5. Pinned SGLang `main` (`21648df5`) + Rust TreeCore + SHA-256 verified `sglang-kernel-xpu==0.9.0`
+WORKDIR /sgl-workspace
+RUN set -eux; \
+    git init /sgl-workspace/sglang; \
+    git -C /sgl-workspace/sglang remote add origin "${SGLANG_REPO}"; \
+    git -C /sgl-workspace/sglang fetch --depth 1 origin "${SGLANG_COMMIT}"; \
+    git -C /sgl-workspace/sglang checkout FETCH_HEAD; \
+    cd /sgl-workspace/sglang; \
+    rust_chan="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust/rust-toolchain.toml)"; \
+    rustup default "${rust_chan}"; \
+    rustc --version && cargo --version; \
+    cd /sgl-workspace/sglang/python; \
+    cp pyproject_xpu.toml pyproject.toml; \
+    CARGO_TARGET_DIR=/tmp/sglang-cargo-target /root/.local/bin/uv pip install --no-cache \
+        --index-strategy unsafe-best-match -e "." \
+        --extra-index-url https://download.pytorch.org/whl/xpu; \
+    rm -rf /tmp/sglang-cargo-target; \
+    /root/.local/bin/uv pip install --no-cache --no-deps "xgrammar==${XGRAMMAR_VERSION}"; \
+    /root/.local/bin/uv pip install --no-cache "apache-tvm-ffi==${APACHE_TVM_FFI_VERSION}"; \
+    mkdir -p /tmp/whl090 && cd /tmp/whl090; \
+    wget -q "https://github.com/sgl-project/whl/releases/download/sglang-kernel-xpu-v${SGLANG_KERNEL_XPU_VERSION}/sglang_kernel_xpu-${SGLANG_KERNEL_XPU_VERSION}-cp310-abi3-manylinux_2_38_x86_64.whl"; \
+    echo "36a9f10cc6d9adaf26bcb1884d7bc6e3b53a42a09f7bfd38c553b38951a8a239  sglang_kernel_xpu-${SGLANG_KERNEL_XPU_VERSION}-cp310-abi3-manylinux_2_38_x86_64.whl" | sha256sum -c -; \
+    /root/.local/bin/uv pip install --no-cache --no-deps --force-reinstall \
+        "./sglang_kernel_xpu-${SGLANG_KERNEL_XPU_VERSION}-cp310-abi3-manylinux_2_38_x86_64.whl"; \
+    cd / && rm -rf /tmp/whl090
+
+ENV SGLANG_RUST_BUILD_MODE=never \
+    SGL_KERNEL_ARCH=_xe20 \
+    SYCL_UR_USE_LEVEL_ZERO_V2=1 \
+    SYCL_CACHE_PERSISTENT=0 \
+    UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1 \
+    FI_PROVIDER=tcp \
+    FI_TCP_IFACE=lo \
+    GLOO_SOCKET_IFNAME=lo
+
+# 6. Build-time offline smoke test
+RUN cd / && python3 -c "\
+import glob, importlib.metadata, os, torch, triton, sgl_kernel; \
+from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig; \
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost; \
+from sglang.srt.mem_cache.cpp_utils.native_hash import ensure_native_hash; \
+from sglang.srt.mem_cache.rust_tree_core import extension as rtc_ext; \
+rtc_ext.load_tree_core_extension(); \
+ensure_native_hash(); \
+kdir = os.path.dirname(sgl_kernel.__file__); \
+sos = sorted(os.path.basename(p) for p in glob.glob(os.path.join(kdir, '_xe20', '*.so'))); \
+print('SGLANG_MAIN_K090_NEO2644_SMOKE_OK:', torch.__version__, triton.__version__, \
+      importlib.metadata.version('sglang-kernel-xpu'), 'xe20_libs=', len(sos), \
+      'qsa_present=', any('QSA' in s for s in sos), 'native_hash=OK')"
+
+CMD ["bash"]

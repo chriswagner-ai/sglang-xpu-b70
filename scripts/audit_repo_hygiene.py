@@ -147,7 +147,9 @@ def gate1_and_gate2(files: list[pathlib.Path]) -> list[str]:
                     hit = m.group(0)
                     if name == "email_addr" and hit.endswith("users.noreply.github.com"):
                         continue
-                    if name == "secret_token" and hit.startswith("hf_transformers"):
+                    if name == "secret_token" and (
+                        hit.startswith("hf_transformers") or hit.startswith("hf_generation")
+                    ):
                         continue
                     errors.append(f"[GATE1-LEAK:{name}] {rel}:{lineno} -> {hit!r}")
     return errors
