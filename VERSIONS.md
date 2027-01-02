@@ -4,9 +4,25 @@ Every patch, overlay, and ESIMD/SYCL kernel in this repository was developed, co
 
 ---
 
-## 1. `v2.0.0` (`main-v9-esimd` / `main-v8`) Stack Pins (`docker/Dockerfile.main-k090-neo2644`)
+## 1. `v2.1.0` (`main-v10-pt216` — Recommended) Stack Pins (`docker/Dockerfile.main-20270102-pt216-neo2644`)
 
 ### 1a. Upstream Git & Wheel Pins
+
+| Component | Repository / Source | Pinned Commit / Version | SHA-256 / Notes |
+| :--- | :--- | :--- | :--- |
+| **SGLang** | `https://github.com/sgl-project/sglang.git` | `c04e2116eb6ff48b36f9f64b1ba5809806201d23` | `2027-01-02` (post-`v1.0.1`, `+597` commits over `21648df5`); Rust TreeCore `_MAX_SUPPORTED_TORCH=(2, 16)` + relaxed `pyproject_xpu.toml` torch pin |
+| **sglang-kernel-xpu** | `sgl-project/whl` (`sglang-kernel-xpu-v0.9.0`) | `sglang_kernel_xpu-0.9.0-cp310-abi3-manylinux_2_38_x86_64.whl` | `36a9f10cc6d9adaf26bcb1884d7bc6e3b53a42a09f7bfd38c553b38951a8a239` (verified runtime-compatible with `torch 2.16.0+xpu`) |
+| **PyTorch / Triton XPU** | `https://download.pytorch.org/whl/xpu` | `torch==2.16.0+xpu`, `torchvision==0.29.2+xpu`, `torchaudio==2.11.1+xpu`, `triton-xpu==3.9.1` | Ubuntu `24.04`, Python `3.12.3`; requires `FI_PROVIDER_PATH=/opt/venv/lib/libfabric` for `oneccl==2022.2.1` (`libfabric 2.6.13`) |
+| **Intel oneAPI** | Intel APT repo | `intel-deep-learning-essentials=2026.2.0-631` | Container-native `icpx 2026.3.1.20261218` (BMG AOT `-fsycl-targets=spir64_gen -Xs "-device bmg"`, `68/68` kernels `0 B` GRF spill), `oneCCL 2022.2.1`, MKL `2026.2` |
+| **XGrammar / TVM-FFI** | PyPI | `xgrammar==0.1.33`, `apache-tvm-ffi==0.1.11` | Pinned inside `Dockerfile.main-20270102-pt216-neo2644` |
+
+*(Uses the identical SHA-256 verified `NEO 26.44.40734.8` / `IGC 2.43.9+23453` / `Level Zero 1.34.0` driver package set listed in §2b below.)*
+
+---
+
+## 2. `v2.0.0` (`main-v9-esimd` / `main-v8`) Stack Pins (`docker/Dockerfile.main-k090-neo2644`)
+
+### 2a. Upstream Git & Wheel Pins
 
 | Component | Repository / Source | Pinned Commit / Version | SHA-256 / Notes |
 | :--- | :--- | :--- | :--- |
@@ -16,7 +32,7 @@ Every patch, overlay, and ESIMD/SYCL kernel in this repository was developed, co
 | **Intel oneAPI** | Intel APT repo | `intel-deep-learning-essentials=2026.1.3-10` | Container-native `icpx 2026.1.1` (BMG AOT `-fsycl-targets=spir64_gen -Xs "-device bmg"`), `oneCCL 2022.1`, MKL `2026.1`, MPI `2021.18` |
 | **XGrammar / TVM-FFI** | PyPI | `xgrammar==0.1.33`, `apache-tvm-ffi==0.1.11` | Pinned inside `Dockerfile.main-k090-neo2644` |
 
-### 1b. Intel Graphics Userspace Drivers (`NEO 26.44` / `IGC 2.43.9`, SHA-256 Verified)
+### 2b. Intel Graphics Userspace Drivers (`NEO 26.44` / `IGC 2.43.9`, SHA-256 Verified)
 
 | Package | Version | SHA-256 |
 | :--- | :--- | :--- |
@@ -31,9 +47,9 @@ Every patch, overlay, and ESIMD/SYCL kernel in this repository was developed, co
 
 ---
 
-## 2. Historical Golden Stack v6 Pins (`docker/Dockerfile.golden-v6` & `docker/Dockerfile.qwen4-v6`)
+## 3. Historical Golden Stack v6 Pins (`docker/Dockerfile.golden-v6` & `docker/Dockerfile.qwen4-v6`)
 
-### 2a. Upstream Git Pins
+### 3a. Upstream Git Pins
 
 | Component | Repository | Pinned Commit / Version | Build Notes |
 | :--- | :--- | :--- | :--- |
@@ -42,7 +58,7 @@ Every patch, overlay, and ESIMD/SYCL kernel in this repository was developed, co
 | **torch_memory_saver** | `https://github.com/fzyzcjy/torch_memory_saver.git` | `a5c99f11b18ebb8e9fda71a68812e476ae49e417` | Built with `TMS_PLATFORM=xpu` |
 | **XGrammar** | PyPI | `xgrammar==0.1.33` | Installed `--no-deps` |
 
-### 2b. Intel Graphics Userspace Drivers (`NEO 26.40` / `IGC 2.42.6`, SHA-256 Verified)
+### 3b. Intel Graphics Userspace Drivers (`NEO 26.40` / `IGC 2.42.6`, SHA-256 Verified)
 
 | Package | Version | SHA-256 |
 | :--- | :--- | :--- |
@@ -57,15 +73,19 @@ Every patch, overlay, and ESIMD/SYCL kernel in this repository was developed, co
 
 ---
 
-## 3. Target Hardware Envelope
+## 4. Target Hardware Envelope
 
 - **GPU:** `1x / 2x / 4x Intel Arc Pro B70` (`BMG-G31` / Xe2, `32` Xe2 cores/card, `32 GiB` GDDR6 @ `608 GB/s`, `24 MiB` L2, PCIe Gen5 x16).
 - **Linux Host KMD:** `xe` kernel driver (`iommu=pt`, `pcie_aspm=off` recommended for low-latency PCIe BAR2 P2P).
 
 ---
 
-## 4. Release Changelog
+## 5. Release Changelog
 
+- **`v2.1.0` (`2027-01-02`) — SGLang `2027-01-02` (`c04e2116`, post-`v1.0.1`) + `PyTorch 2.16.0+xpu` + `Triton 3.9.1` + `icpx 2026.3.1`:**
+  - Adds reproducible `docker/Dockerfile.main-20270102-pt216-neo2644`, `36` rebased Python overlays in `patches/main-v10-pt216/` (sharing `patches/main-v9-esimd/src/`), `scripts/build_main_v10_pt216.sh` (`compiler/latest` support in `build_main_v9_esimd.sh`), `scripts/serve_sglang_main_v10_pt216.sh`, and warm-cache paired raw JSON scorecard `benchmarks/pt214_vs_pt216/`.
+  - Fixes & documents 5 upstream `PT 2.16` / `SGLang 2027-01-02` compatibility issues: `oneccl 2022.2.1` / `libfabric 2.6.13` `FI_PROVIDER_PATH=/opt/venv/lib/libfabric` bug, Rust TreeCore `_MAX_SUPPORTED_TORCH=(2, 16)`, `pyproject_xpu.toml` torch pin, `#62699` unconditional CUDA query in `qsa/sparse_attn.py`, and `icpx 2026.3.1` `compiler/latest` + deprecated env cleanup.
+  - Achieves `16/16` solo `ms/step` wins vs. `v2.0.0` (`PT 2.14`), `+20.5%` to `+27.1%` faster long-context prefill (`45K–80K`, up to `5,022 prefill tok/s` on `TP=2`), `+17.2%` `TP=1` `C=4` (`396.9 tok/s`), `294.8 tok/s` Code & `476.2 tok/s` JSON on `TP=4`, and `-230..245 MiB/card` VRAM (`+3,456` KV tokens on `TP=1`) with `12/12` bit-exact short rows (`sha_eq=True`), `68/68` BMG AOT kernels at `0 B` GRF spill, `0 KiB` DRM/TTM spill, and `80/80` raw outputs audited.
 - **`v2.0.0` (`2027-01-02`) — `main-v9-esimd` Xe2 Intel ESIMD & Megakernel Fusion (`6/6` Engines, `68/68` Zero-Spill BMG Kernels):**
   - Adds reproducible `docker/Dockerfile.main-k090-neo2644` (`sglang@21648df5` + `sglang-kernel-xpu==0.9.0` + `NEO 26.44.40734.8` / `IGC 2.43.9`), `patches/main-v8/` (`31` base overlays + BAR2 P2P `v0.3.8`), `patches/main-v9-esimd/` (`10` overlays + `7` C++/ESIMD/SYCL sources), unified CPU-only BMG AOT builder `scripts/build_main_v9_esimd.sh` (+ fail-closed IGC GRF zero-spill verifier), portable launcher `scripts/serve_sglang_main_v9_esimd.sh`, benchmark harness `scripts/bench_sglang_main_v9_esimd_matrix.py`, and paired raw JSON scorecard `benchmarks/main_v8_vs_main_v9_esimd/`.
   - Cuts `main-v8 -> main-v9-esimd` decode step latency across all 4 live topologies (`-25.7%` to `-42.4%` latency / `+34.6%` to `+73.7%` step rate; `C=4` `+38.5%` to `+67.2%`) at `0 B` IGC AOT GRF spill (`68/68` kernels, `ss_ops=0`), `0 KiB` DRM/TTM VRAM spill (`8/8` arms), `5/5` needles, `0` CJK bleed, and `80/80` raw outputs verified.

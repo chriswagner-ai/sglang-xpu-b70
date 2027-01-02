@@ -1,14 +1,15 @@
 # SGLang-XPU Patch & Intel Xe2 ESIMD Engine Catalog
 
-This repository maintains two complete, non-overlapping source-only stacks for Intel Arc Pro B70 (`BMG-G31` / Xe2):
-1. **`main-v9-esimd` over `main-v8` (`v2.0.0`, Recommended):** `6` zero-spill Xe2 ESIMD/SYCL C++ engines (`68/68` BMG AOT kernels, `0 B` GRF spill) + BAR2 P2P `v0.3.8` + `10` `:ro` v9 overlays layered over `31` `:ro` `main-v8` overlays on pinned `sglang@21648df5` + `sglang-kernel-xpu 0.9.0` (`docker/Dockerfile.main-k090-neo2644`).
-2. **Golden Stack v6 (`v1.0.0`, Preserved):** `22` normalized patches (`#01..#19`, `+2,997 / -186` LOC) plus the `Qwen4-35B-A3B` XPU unlock suite (`patch_sglang_qwen4_xpu.py` + `qwen4_exp_int4_ple.py`) on pinned `sglang@23abe0e4f` + `sgl-kernel-xpu@65f1e78d` (`docker/Dockerfile.golden-v6` & `docker/Dockerfile.qwen4-v6`).
+This repository maintains three complete, non-overlapping source-only stacks for Intel Arc Pro B70 (`BMG-G31` / Xe2):
+1. **`main-v10-pt216` (`v2.1.0`, Recommended):** `36` `:ro` Python overlays (`patches/main-v10-pt216/{main-v8,main-v9-esimd}/`) rebased onto `sglang@c04e2116` (`2027-01-02`, post-`v1.0.1`) + `PyTorch 2.16.0+xpu` + `Triton 3.9.1` + `oneAPI 2026.2.0` (`icpx 2026.3.1`), sharing the same `7` zero-spill C++/ESIMD/SYCL sources in `patches/main-v9-esimd/src/` (`68/68` BMG AOT kernels at `0 B` GRF spill under `icpx 2026.3.1`, compiled via `scripts/build_main_v10_pt216.sh`, launched via `scripts/serve_sglang_main_v10_pt216.sh`, `docker/Dockerfile.main-20270102-pt216-neo2644`).
+2. **`main-v9-esimd` over `main-v8` (`v2.0.0`, Preserved):** `6` zero-spill Xe2 ESIMD/SYCL C++ engines (`68/68` BMG AOT kernels, `0 B` GRF spill under `icpx 2026.1.1`) + BAR2 P2P `v0.3.8` + `10` `:ro` v9 overlays layered over `31` `:ro` `main-v8` overlays on pinned `sglang@21648df5` + `PyTorch 2.14.0+xpu` + `sglang-kernel-xpu 0.9.0` (`docker/Dockerfile.main-k090-neo2644`).
+3. **Golden Stack v6 (`v1.0.0`, Preserved):** `22` normalized patches (`#01..#19`, `+2,997 / -186` LOC) plus the `Qwen4-35B-A3B` XPU unlock suite (`patch_sglang_qwen4_xpu.py` + `qwen4_exp_int4_ple.py`) on pinned `sglang@23abe0e4f` + `sgl-kernel-xpu@65f1e78d` (`docker/Dockerfile.golden-v6` & `docker/Dockerfile.qwen4-v6`).
 
 ---
 
-## 1. `main-v9-esimd` Six Zero-Spill Xe2 ESIMD/SYCL Engines (`patches/main-v9-esimd/` & `patches/main-v8/`)
+## 1. `main-v10-pt216` / `main-v9-esimd` Six Zero-Spill Xe2 ESIMD/SYCL Engines (`patches/main-v9-esimd/src/`)
 
-All `6` ESIMD/SYCL engines plus BAR2 P2P `v0.3.8` are built from plain-text source under `patches/main-v9-esimd/src/` via `scripts/build_main_v9_esimd.sh` (CPU-only Docker compile inside `sglang-xpu:main-k090-neo2644` with container-native `icpx 2026.1.1` and fail-closed `IGC_ShaderDumpEnable=1` GRF spill verification):
+All `6` ESIMD/SYCL engines plus BAR2 P2P `v0.3.8` are built from plain-text source under `patches/main-v9-esimd/src/` via `scripts/build_main_v10_pt216.sh` (`PT 2.16` / `icpx 2026.3.1`) or `scripts/build_main_v9_esimd.sh` (`PT 2.14` / `icpx 2026.1.1`) with CPU-only Docker compilation and fail-closed `IGC_ShaderDumpEnable=1` GRF spill verification:
 
 | Track & Toggle | C++ Source & `:ro` Overlays | BMG AOT Kernels (`0 B` GRF Spill) | Launch Cut / Step | Mechanism & Verified Cold-L2 `XPUGraph` Win |
 | :--- | :--- | :---: | :---: | :--- |

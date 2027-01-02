@@ -4,7 +4,20 @@ All measurements below were collected on `1x–4x Intel Arc Pro B70` (`BMG-G31` 
 
 ---
 
-## 1. `v2.0.0`: SGLang-XPU `main-v8` vs. `main-v9-esimd` (`6/6` Zero-Spill Xe2 ESIMD/SYCL Engines)
+## 1. `v2.1.0`: Warm-Cache Paired `PT 2.14` (`v2.0.0`) vs. `PT 2.16` + `SGLang 2027-01-02` (`v2.1.0`)
+
+**Model:** `Qwen4-35B-A3B-W4A16-G128-INT4PLE-G32-AutoRound` (`PLE_OFFLOAD=pinned`) + `DFlash2` (`b=8`) / `SPEC=none` | **Stack:** `sglang@c04e2116` (`2027-01-02`, post-`v1.0.1`), `torch 2.16.0+xpu`, `triton-xpu 3.9.1`, `oneAPI 2026.2.0` (`icpx 2026.3.1`), `oneccl 2022.2.1` (`FI_PROVIDER_PATH=/opt/venv/lib/libfabric`), `sglang-kernel-xpu 0.9.0`, `NEO 26.44.40734.8`, `IGC 2.43.9`.  
+**Primary Raw JSON & Full Scorecard:** [`../benchmarks/pt214_vs_pt216/`](../benchmarks/pt214_vs_pt216/README.md) ([`pt214_vs_pt216_matrix.json`](../benchmarks/pt214_vs_pt216/pt214_vs_pt216_matrix.json)).
+
+- **Highlights (`80/80` raw outputs audited, `12/12` short rows `sha_eq=True`, `68/68` BMG AOT `0 B` GRF spill, `0 KiB` DRM spill):**
+  - `TP=1` `dflash2`: `gen_short_code` `23.581 ->` **`23.406 ms/step`** (`176.41 tok/s`), `45.6K` cold TTFT `16.717 ->` **`13.873 s` (`+20.5%` prefill)**, `C=4` `338.6 ->` **`396.9 tok/s` (`+17.2%`, `0.539 J/tok`)**, VRAM `29.85 -> 29.62 GiB` (`+3,456` KV tokens: `60,544`).
+  - `TP=1` `none`: `gen_short_code` `13.143 ->` **`13.066 ms/step`** (`76.54 tok/s`), `44.4K` cold TTFT `16.550 ->` **`13.701 s` (`+20.8%` prefill)**, `C=4` `236.9 ->` **`240.2 tok/s`**.
+  - `TP=2` `dflash2 + HiCache=1`: `gen_short_code` `17.085 ->` **`16.593 ms/step`** (`220.40 tok/s`), `short_json` `400.70 ->` **`405.06 tok/s`**, `80K` cold TTFT `19.949 ->` **`15.905 s` (`5,021.8 prefill tok/s`, `+25.4%`)**, `C=4` `345.2 ->` **`352.0 tok/s`**.
+  - `TP=4` `dflash2`: `gen_short_code` `14.573 ->` **`14.313 ms/step`** (**`294.83 tok/s`**), `short_json` `465.94 ->` **`476.19 tok/s` (`12.750 ms/step`)**, `78K` cold TTFT `20.462 ->` **`16.100 s` (`4,841.7 prefill tok/s`, `+27.1%`)**, `C=4` `628.8` vs. `621.8 tok/s` (`-1.1%` parity).
+
+---
+
+## 2. `v2.0.0`: SGLang-XPU `main-v8` vs. `main-v9-esimd` (`6/6` Zero-Spill Xe2 ESIMD/SYCL Engines)
 
 **Model:** `Qwen4-35B-A3B-W4A16-G128-INT4PLE-G32-AutoRound` (`PLE_OFFLOAD=pinned`) + `DFlash2` (`b=8`) / `SPEC=none` | **Stack:** `sglang@21648df5` + `sglang-kernel-xpu 0.9.0`, `NEO 26.44.40734.8`, `IGC 2.43.9`, `Level Zero 1.34.0`, `icpx 2026.1.1`.  
 **Primary Raw JSON & Full Per-Workload Scorecard:** [`../benchmarks/main_v8_vs_main_v9_esimd/`](../benchmarks/main_v8_vs_main_v9_esimd/README.md) ([`main_v8_vs_main_v9_esimd_matrix.json`](../benchmarks/main_v8_vs_main_v9_esimd/main_v8_vs_main_v9_esimd_matrix.json)).
@@ -31,7 +44,7 @@ All measurements below were collected on `1x–4x Intel Arc Pro B70` (`BMG-G31` 
 
 ---
 
-## 2. Historical Golden Stack v6 (`22` Patches) vs. Zero-Patch Stock (`0` Patches)
+## 3. Historical Golden Stack v6 (`22` Patches) vs. Zero-Patch Stock (`0` Patches)
 
 **Model:** `Qwen3.8-27B-GPTQ-Int4` + `DFlash2` (`block_size=8`, enabled on **both** Zero-Patch Stock and Golden Stack v6) | **Stack:** `sglang@23abe0e4f` + `sgl-kernel-xpu@65f1e78d`, `NEO 26.40.40196.8`, `IGC 2.42.6`, `Level Zero 1.34.0`.  
 **Primary Per-Run JSONs (`TP=1/2/4`, incl. boot `server_args`):** [`../benchmarks/golden_v6_vs_stock_opt0/`](../benchmarks/golden_v6_vs_stock_opt0/README.md) ([`stock_opt0_tp4.json`](../benchmarks/golden_v6_vs_stock_opt0/stock_opt0_tp4.json) vs. [`golden_v6_opt13_tp4.json`](../benchmarks/golden_v6_vs_stock_opt0/golden_v6_opt13_tp4.json)).
@@ -53,7 +66,7 @@ All measurements below were collected on `1x–4x Intel Arc Pro B70` (`BMG-G31` 
 
 ---
 
-## 3. Qwen4-35B-A3B Scientific Eval & `INT4-PLE-G32` Champions
+## 4. Qwen4-35B-A3B Scientific Eval & `INT4-PLE-G32` Champions
 
 ### Uniform `TP=4` Quality Evaluation (`24,480` Responses, `TEXT_ONLY=1`, `temp=0.0`)
 
@@ -83,9 +96,9 @@ All measurements below were collected on `1x–4x Intel Arc Pro B70` (`BMG-G31` 
 
 ---
 
-## 4. Essential Intel Arc Pro B70 (`Xe2`) Runtime Guardrails
+## 5. Essential Intel Arc Pro B70 (`Xe2`) Runtime Guardrails
 
-1. **Loopback Pinning (`Gotcha #26`):** Always export `FI_PROVIDER=tcp FI_TCP_IFACE=lo GLOO_SOCKET_IFNAME=lo` so unrelated Docker bridges never stall `oneCCL` / `torch.distributed` initialization.
+1. **Loopback Pinning & `PyTorch 2.16+xpu` `libfabric` Provider Path (`Gotcha #26` + `oneccl 2022.2.1`):** Always export `FI_PROVIDER=tcp FI_TCP_IFACE=lo GLOO_SOCKET_IFNAME=lo`, AND on `torch 2.16.0+xpu` (`oneccl 2022.2.1` / `libfabric 2.6.13`) always set `FI_PROVIDER_PATH=/opt/venv/lib/libfabric` so `libfabric.so` finds `libtcp-fi.so` inside the virtualenv instead of failing with `onecclCommInitRank failed with code 11`.
 2. **Single-Card `TP=1` Rule (`Gotcha #20`):** Never pass `CCL_*` environment variables when `TP=1`.
 3. **Host Pinned Memory Lock:** Always pass `--ulimit memlock=-1:-1 --shm-size=32g --cap-add=SYS_PTRACE --ipc=host` to `docker run` when using BAR2 P2P or pinned host PLE (`11.92–38.15 GiB`).
 4. **SYCL / Level Zero Flags:** Keep `SGL_KERNEL_ARCH=_xe20 SYCL_UR_USE_LEVEL_ZERO_V2=1 SYCL_CACHE_PERSISTENT=0 UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1 ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` and persist Triton/Inductor caches keyed by image + NEO + IGC version (`scripts/lib_b70_sglang_env.sh`).

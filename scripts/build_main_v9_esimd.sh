@@ -213,7 +213,7 @@ compile_one_inside() {
         "${src_path}"
         -o "${out_so}"
         "-L${torch_dir}/lib"
-        "-Wl,-rpath,${torch_dir}/lib:/opt/intel/oneapi/compiler/2026.1/lib"
+        "-Wl,-rpath,${torch_dir}/lib:/opt/intel/oneapi/compiler/latest/lib"
         -ltorch -ltorch_cpu -ltorch_xpu -ltorch_python -lc10 -lc10_xpu
         "${extra_link[@]}"
     )
@@ -248,9 +248,9 @@ if [[ "${IN_CONTAINER}" == "1" ]]; then
     if [[ "${DRY_RUN}" != "1" ]] && ! command -v icpx >/dev/null 2>&1; then
         set +u
         # shellcheck disable=SC1091
-        source /opt/intel/oneapi/compiler/2026.1/env/vars.sh >/dev/null 2>&1 || true
+        source /opt/intel/oneapi/compiler/latest/env/vars.sh >/dev/null 2>&1 || true
         set -u
-        export PATH="/opt/intel/oneapi/compiler/2026.1/bin:${PATH}"
+        export PATH="/opt/intel/oneapi/compiler/latest/bin:${PATH}"
     fi
     if [[ "${DRY_RUN}" != "1" ]] && ! command -v icpx >/dev/null 2>&1; then
         echo "ERROR: icpx not found inside container." >&2
