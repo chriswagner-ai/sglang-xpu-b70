@@ -6,7 +6,7 @@
 
 ## Arms Compared (Both Warm Triton Cache, All 6/6 ESIMD/SYCL + BAR2 P2P v0.3.8 Active)
 
-- **`pt214_v9` (`v2.0.0`):** `sglang-xpu:main-k090-neo2644` (`sglang@21648df5a956`, `torch 2.14.0+xpu`, `triton-xpu 3.8.0`, `oneAPI 2026.1.3` / `icpx 2026.1.1`, `oneccl 2021.17`, `sglang-kernel-xpu 0.9.0`).
+- **`pt214_v9` (`v2.0.0`):** `sglang-xpu:main-k090-neo2644` (`sglang@21648df5a956`, `torch 2.14.0+xpu`, `triton-xpu 3.8.0`, `oneAPI 2026.1.3` / `icpx 2026.1.1`, `oneccl 2022.1.1`, `sglang-kernel-xpu 0.9.0`).
 - **`pt216_v10` (`v2.1.0`):** `sglang-xpu:main-20270102-pt216-neo2644` (`sglang@c04e2116eb6f`, `torch 2.16.0+xpu`, `triton-xpu 3.9.1`, `oneAPI 2026.2.0-631` / `icpx 2026.3.1`, `oneccl 2022.2.1` + `FI_PROVIDER_PATH=/opt/venv/lib/libfabric`, `sglang-kernel-xpu 0.9.0`).
 
 ## Verification Gates

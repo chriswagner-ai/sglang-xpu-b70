@@ -13,7 +13,7 @@ Every patch, overlay, and ESIMD/SYCL kernel in this repository was developed, co
 | **SGLang** | `https://github.com/sgl-project/sglang.git` | `c04e2116eb6ff48b36f9f64b1ba5809806201d23` | `2027-01-02` (post-`v1.0.1`, `+597` commits over `21648df5`); Rust TreeCore `_MAX_SUPPORTED_TORCH=(2, 16)` + relaxed `pyproject_xpu.toml` torch pin |
 | **sglang-kernel-xpu** | `sgl-project/whl` (`sglang-kernel-xpu-v0.9.0`) | `sglang_kernel_xpu-0.9.0-cp310-abi3-manylinux_2_38_x86_64.whl` | `36a9f10cc6d9adaf26bcb1884d7bc6e3b53a42a09f7bfd38c553b38951a8a239` (verified runtime-compatible with `torch 2.16.0+xpu`) |
 | **PyTorch / Triton XPU** | `https://download.pytorch.org/whl/xpu` | `torch==2.16.0+xpu`, `torchvision==0.29.2+xpu`, `torchaudio==2.11.1+xpu`, `triton-xpu==3.9.1` | Ubuntu `24.04`, Python `3.12.3`; requires `FI_PROVIDER_PATH=/opt/venv/lib/libfabric` for `oneccl==2022.2.1` (`libfabric 2.6.13`) |
-| **Intel oneAPI** | Intel APT repo | `intel-deep-learning-essentials=2026.2.0-631` | Container-native `icpx 2026.3.1.20261218` (BMG AOT `-fsycl-targets=spir64_gen -Xs "-device bmg"`, `68/68` kernels `0 B` GRF spill), `oneCCL 2022.2.1`, MKL `2026.2` |
+| **Intel oneAPI** | Intel APT repo | `intel-deep-learning-essentials=2026.2.0-631` | Container-native `icpx 2026.3.1.20261218` (BMG AOT `-fsycl-targets=spir64_gen -Xs "-device bmg"`, `68/68` kernels `0 B` GRF spill), APT `oneCCL 2022.3`, `MKL 2026.3` |
 | **XGrammar / TVM-FFI** | PyPI | `xgrammar==0.1.33`, `apache-tvm-ffi==0.1.11` | Pinned inside `Dockerfile.main-20270102-pt216-neo2644` |
 
 *(Uses the identical SHA-256 verified `NEO 26.44.40734.8` / `IGC 2.43.9+23453` / `Level Zero 1.34.0` driver package set listed in §2b below.)*
