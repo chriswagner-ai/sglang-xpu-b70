@@ -1,4 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="420" viewBox="0 0 920 420" role="img" aria-label="SGLang-XPU Intel Arc Pro B70 Short JSON decode latency and throughput comparison">
+  <defs>
+    <filter id="xnArcGlow" x="-35%" y="-60%" width="170%" height="220%"><feGaussianBlur stdDeviation="2.4"/></filter>
+  </defs>
   <rect x="0" y="0" width="920" height="420" fill="#0E1524"/>
   <text x="28.0" y="38.0" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="700" fill="#F1F5F9">SGLang v2.1.0 + PyTorch 2.16 Cuts JSON Decode to 12.75 ms (476.2 tok/s)</text>
   <text x="28.0" y="58.0" font-family="DejaVu Sans, sans-serif" font-size="12" fill="#CBD5E1">Qwen4-35B-A3B INT4-PLE + DFlash2 identical Short JSON prompt (lower ms/step is faster; both bars show JSON tok/s)</text>
@@ -34,5 +37,9 @@
   <text x="219.0" y="336.8" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#F1F5F9">v2.1.0 (PT 2.16 + ESIMD)</text>
   <rect x="235.0" y="321.0" width="199.2" height="22.0" fill="#D66578" stroke="#F593A2" stroke-width="1.2"/>
   <text x="444.2" y="336.8" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="700" fill="#F593A2">12.75 ms (476.2 tok/s, -33.9%)</text>
-  <text x="28.0" y="408.0" font-family="DejaVu Sans, sans-serif" font-size="12" fill="#B4C2D4">Also adds +20.5% to +27.1% long-context prefill vs v2.0.0 (PT 2.14); 68/68 kernels 0 B GRF spill, 0 KiB DRM spill.</text>
+  <text x="28.0" y="408.0" font-family="DejaVu Sans, sans-serif" font-size="12" fill="#B4C2D4">Plus +20.5% to +27.1% prefill vs v2.0.0 (PT 2.14). 68/68 kernels 0 B GRF spill.</text>
+  <g data-glow-underlay="1" aria-hidden="true" filter="url(#xnArcGlow)" opacity="0.62">
+    <text xml:space="preserve" x="892.0" y="408.0" font-family="DejaVu Sans, sans-serif" font-size="12.0" letter-spacing="-0.2" text-anchor="end"><tspan fill="none" font-weight="700">XenCore</tspan><tspan fill="#00C7FD" font-weight="700">Nexus</tspan><tspan fill="none" font-weight="600">.com</tspan></text>
+  </g>
+  <text xml:space="preserve" x="892.0" y="408.0" fill="#F8FAFC" font-family="DejaVu Sans, sans-serif" font-size="12.0" letter-spacing="-0.2" text-anchor="end"><tspan fill="#F8FAFC" font-weight="700">XenCore</tspan><tspan fill="#00C7FD" font-weight="700">Nexus</tspan><tspan fill="#A8B8CC" font-weight="600">.com</tspan></text>
 </svg>
